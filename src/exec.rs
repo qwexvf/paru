@@ -14,10 +14,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use log::debug;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use signal_hook::consts::signal::*;
 use signal_hook::flag as signal_flag;
 use std::sync::LazyLock;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tr::tr;
 
 pub static DEFAULT_SIGNALS: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| {

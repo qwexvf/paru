@@ -91,7 +91,9 @@ impl Stage {
     /// Recognise a makepkg status line. Returns None for anything else.
     fn from_output(line: &str) -> Option<Stage> {
         let line = line.trim();
-        let rest = line.strip_prefix("==>").or_else(|| line.strip_prefix("->"))?;
+        let rest = line
+            .strip_prefix("==>")
+            .or_else(|| line.strip_prefix("->"))?;
         let rest = rest.trim();
 
         // longest / most specific prefixes first
@@ -199,10 +201,7 @@ impl App {
     }
 
     fn done(&self) -> usize {
-        self.jobs
-            .iter()
-            .filter(|j| j.stage == Stage::Done)
-            .count()
+        self.jobs.iter().filter(|j| j.stage == Stage::Done).count()
     }
 
     fn failed(&self) -> usize {
@@ -303,10 +302,7 @@ impl App {
 
     /// Was this click inside the sidebar, and if so on which row?
     fn hit(&self, col: u16, row: u16) -> Option<usize> {
-        if row < self.rows_top
-            || col < self.rows_left
-            || col >= self.rows_left + self.rows_width
-        {
+        if row < self.rows_top || col < self.rows_left || col >= self.rows_left + self.rows_width {
             return None;
         }
         let i = (row - self.rows_top) as usize;
@@ -356,7 +352,10 @@ fn skeleton(width: usize, frame: usize, lit: Style, dim: Style) -> Vec<Span<'sta
     let mut spans = Vec::with_capacity(width);
     for x in 0..width {
         let inside = x + band >= head && x < head;
-        spans.push(Span::styled(if inside { "▓" } else { "░" }, if inside { lit } else { dim }));
+        spans.push(Span::styled(
+            if inside { "▓" } else { "░" },
+            if inside { lit } else { dim },
+        ));
     }
     spans
 }
@@ -381,8 +380,8 @@ fn draw(f: &mut Frame, app: &mut App) {
         .saturating_add(16)
         .clamp(26, 44) as u16;
 
-    let body = Layout::horizontal([Constraint::Min(30), Constraint::Length(sidebar_w)])
-        .split(chunks[1]);
+    let body =
+        Layout::horizontal([Constraint::Min(30), Constraint::Length(sidebar_w)]).split(chunks[1]);
 
     let left = Layout::vertical([Constraint::Length(4), Constraint::Min(0)]).split(body[0]);
 
@@ -463,7 +462,12 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(job.stage.color()),
         )]
     } else {
-        skeleton(bar_w, app.frame, Style::default().fg(job.stage.color()), dim)
+        skeleton(
+            bar_w,
+            app.frame,
+            Style::default().fg(job.stage.color()),
+            dim,
+        )
     };
     f.render_widget(
         Paragraph::new(Line::from(bar)),
@@ -510,7 +514,11 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
         let selected = app.selected == i;
         let mut name = job.name.clone();
         if name.chars().count() > name_w {
-            name = name.chars().take(name_w.saturating_sub(1)).collect::<String>() + "…";
+            name = name
+                .chars()
+                .take(name_w.saturating_sub(1))
+                .collect::<String>()
+                + "…";
         }
 
         let glyph = match job.stage {
@@ -687,7 +695,11 @@ fn teardown(term: &mut Term) -> Result<()> {
 
 /// Render loop. Ends when every worker has reported in and the sender side
 /// has been dropped.
-async fn run(term: &mut Term, mut app: App, mut rx: UnboundedReceiver<Event>) -> Result<Vec<String>> {
+async fn run(
+    term: &mut Term,
+    mut app: App,
+    mut rx: UnboundedReceiver<Event>,
+) -> Result<Vec<String>> {
     let mut input = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -734,7 +746,11 @@ async fn run(term: &mut Term, mut app: App, mut rx: UnboundedReceiver<Event>) ->
         .map(|j| {
             format!(
                 "{} {} in {}",
-                if j.stage == Stage::Failed { "✗" } else { "✓" },
+                if j.stage == Stage::Failed {
+                    "✗"
+                } else {
+                    "✓"
+                },
                 j.name,
                 human_secs(j.elapsed)
             )

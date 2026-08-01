@@ -777,25 +777,24 @@ impl Installer {
             ));
         }
 
-        let (mut pkgdest, version) = if let Some((pkgdests, version)) =
-            self.prebuilt.remove(base.package_base())
-        {
-            // already built by the parallel prebuild stage — only the
-            // bookkeeping is left.
-            let debug_paths = self.debug_paths(config, base, &pkgdests)?;
-            self.add_pkg(config, base, repo, &pkgdests, &debug_paths)?;
-            self.queue_install(base, &pkgdests, &debug_paths);
-            (pkgdests, version)
-        } else if build {
-            self.build_pkgbuild(config, base, repo, &dir)?
-        } else {
-            printtr!("{}: parsing pkg list...", base);
-            let (pkgdests, version) = parse_package_list(config, &dir, pkgdest)?;
-            let debug_paths = self.debug_paths(config, base, &pkgdests)?;
-            self.add_pkg(config, base, repo, &pkgdests, &debug_paths)?;
-            self.queue_install(base, &pkgdests, &debug_paths);
-            (pkgdests, version)
-        };
+        let (mut pkgdest, version) =
+            if let Some((pkgdests, version)) = self.prebuilt.remove(base.package_base()) {
+                // already built by the parallel prebuild stage — only the
+                // bookkeeping is left.
+                let debug_paths = self.debug_paths(config, base, &pkgdests)?;
+                self.add_pkg(config, base, repo, &pkgdests, &debug_paths)?;
+                self.queue_install(base, &pkgdests, &debug_paths);
+                (pkgdests, version)
+            } else if build {
+                self.build_pkgbuild(config, base, repo, &dir)?
+            } else {
+                printtr!("{}: parsing pkg list...", base);
+                let (pkgdests, version) = parse_package_list(config, &dir, pkgdest)?;
+                let debug_paths = self.debug_paths(config, base, &pkgdests)?;
+                self.add_pkg(config, base, repo, &pkgdests, &debug_paths)?;
+                self.queue_install(base, &pkgdests, &debug_paths);
+                (pkgdests, version)
+            };
 
         match &*base {
             Base::Aur(b) => {
@@ -1008,8 +1007,7 @@ impl Installer {
                 let reporter = &reporter;
                 let dir = base_dir(config, base);
                 async move {
-                    let res =
-                        build_one(config, base, &dir, pkgdest, keep_src, opts, report).await;
+                    let res = build_one(config, base, &dir, pkgdest, keep_src, opts, report).await;
                     reporter.job_done(index, &base.to_string(), res.is_ok());
                     res
                 }
