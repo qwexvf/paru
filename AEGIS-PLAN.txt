@@ -1,0 +1,223 @@
+AEGIS GATE INTEGRATION FOR THE PARU FORK
+========================================
+Handoff doc. Written for a session with no prior context.
+Scope: wire the aegis supply-chain scanner into this paru fork as an
+install gate. Nothing in this file has been implemented yet.
+
+
+0. REPOS INVOLVED
+-----------------
+/home/qwexvf/projects/paru       fork of Morganamilo/paru v2.1.0 (upstream 9ac3578)
+                                 already patched: parallel source prefetch +
+                                 parallel build stage + TUI (see git log)
+/home/qwexvf/projects/aegis/aegis-cli   Go. Supply-chain scanner. Owns the
+                                        PKGBUILD malware scanner already.
+/home/qwexvf/projects/aegis/aegis-rs    Rust clean-room port of the above.
+                                        No AUR/PKGBUILD support yet.
+
+The two aegis repos share contracts with Aegis Cloud only over HTTP/GraphQL.
+There is no in-tree dependency and there must not be one.
+
+
+1. WHAT ALREADY EXISTS IN AEGIS-CLI
+-----------------------------------
+Do NOT rewrite this. It works.
+
+  internal/domain/aur.go            ScanPKGBUILD(AURPackage) -> AURScanResult
+                                    Pure, no I/O. Rules: ioc-package,
+                                    ioc-dep, download-exec, eval-obfuscation,
+                                    hex-obfuscation, foreign-toolchain,
+                                    credential-access, source-bare-ip,
+                                    source-untrusted-host, source-host-drift.
+                                    Severity -> verdict: Critical=Block,
+                                    High=Warn, else Allow.
+  internal/usecase/aur_gate.go      AURGate.Run() — fetch, scan, decide.
+  internal/infra/aursource/         Fetches PKGBUILD + .install from the AUR
+                                    cgit/RPC, or reads a local path.
+  internal/infra/pmwrapper/         paru/yay/pacman argv parsing.
+  internal/interface/cli/aur_command.go
+                                    `aegis aur scan <pkg|path>` and the
+                                    paru/yay/pacman wrapper subcommands.
+
+domain.AURPackage already carries a PrevPKGBUILD field (aur.go:23) that no
+caller currently populates. The diff-aware rules below are what it is for.
+
+
+2. WHY A GATE AND WHERE IT GOES
+-------------------------------
+Timeline of paru's install path, and which steps execute untrusted code.
+Line numbers are src/install.rs in this fork.
+
+  1214  download_pkgbuilds     git fetch from AUR + parse .SRCINFO
+                               -> no exec on the AUR path.
+                               -> DOES exec for -B / pkgbuild-repo targets:
+                                  `makepkg --printsrcinfo` sources the file.
+  1216  pre_build_command      the user's own hook. Not untrusted.
+  1245  review                 spawns $PAGER/bat/$EDITOR on hostile input. Low.
+  1288  check_pgp_keys         gpg --recv-keys. No exec.
+  1292  repo_install           pacman -S from signed repos. Safe.
+  ~948  prefetch_sources       makepkg --verifysource. SOURCES THE PKGBUILD.
+  loop  build stages           makepkg -o (pkgver, prepare), -fe (build,
+                               check, package). FULL ARBITRARY EXEC.
+  364   do_install             pacman -U, runs .install scripts AS ROOT.
+
+=> Gate slot is immediately after line 1214 and before line 1216.
+   That is the last point where every PKGBUILD is on disk and nothing
+   has run yet.
+
+Note: paru's devel/-git update check (devel.rs:253 ls_remote_internal) uses
+`git ls-remote` only. It does NOT run pkgver(). Don't gate there.
+
+
+3. AEGIS-CLI CHANGES NEEDED
+---------------------------
+3.1  Machine-readable output
+     `aegis aur scan` today only calls the human presenter
+     (aur_command.go:44). Add --json emitting []AURScanResult.
+     paru must branch on the per-package verdict, not the process exit code.
+
+3.2  Batch mode over stdin — one process per transaction, not per package.
+     A 40-package -Syu should not fork 40 scanners.
+
+       stdin:
+       {"packages":[
+         {"name":"rtk",
+          "dir":"/home/user/.cache/paru/clone/rtk",
+          "prev_pkgbuild":"<text or null>",
+          "maintainer":"benignobjunior",
+          "prev_maintainer":"benignobjunior",
+          "votes":12,
+          "popularity":0.4,
+          "out_of_date":null,
+          "first_submitted":1750000000,
+          "last_modified":1785000000}]}
+
+       stdout:
+       {"results":[
+         {"package":"rtk","verdict":"warn","findings":[
+           {"severity":"high","rule":"mutable-source-ref",
+            "where":"PKGBUILD:source[]",
+            "message":"...","evidence":"..."}]}]}
+
+     Exit 0 whenever the scan itself succeeded, regardless of verdict.
+     Reserve non-zero for scanner failure. paru decides policy.
+
+3.3  Extend domain.AURPackage with Maintainer, PrevMaintainer, Votes,
+     Popularity, OutOfDate, FirstSubmitted, LastModified. PrevPKGBUILD
+     already exists.
+
+3.4  New diff-aware rules in ScanPKGBUILD. The current scanner only looks
+     at the whole file; diff rules have far lower false-positive rates.
+
+       sha-changed-without-pkgver   CRITICAL. Checksums changed while pkgver
+                                    did not = the upstream tarball was
+                                    swapped under a fixed version.
+       new-source-host              HIGH. A host appears in source=() that
+                                    was not in the previous revision.
+       install-field-added          HIGH. `install=` added = new code that
+                                    runs as root at pacman time.
+       maintainer-changed           HIGH. The orphan-adoption tell. This is
+                                    the core of the Chaos RAT (Jul 2025) and
+                                    Atomic Arch campaigns.
+       mutable-source-ref           MEDIUM. source=() points at a git tag
+                                    archive (github .../archive/vX.tar.gz).
+                                    Tags can be force-pushed, so content at
+                                    a fixed version is not immutable.
+                                    Commit-SHA pins and release assets are
+                                    clean. See rtk's PKGBUILD for an example.
+       vcs-no-checksums             HIGH. -git package with sha256sums=SKIP.
+                                    No integrity anchor at all.
+       typosquat                    HIGH. Levenshtein <=2 against
+                                    `pacman -Slq` plus popular AUR names,
+                                    weighted by low votes + recent
+                                    first_submitted.
+
+     Table tests go in internal/domain/aur_test.go, which already exists.
+
+
+4. PARU-SIDE CHANGES NEEDED
+---------------------------
+4.1  New module src/aegis.rs.
+
+4.2  Config (src/config.rs, src/command_line.rs — copy the ParallelBuild
+     entries added by this fork as a template):
+       AegisGate = off | warn | block     paru.conf
+       AegisBin = aegis                    path to the binary
+       AegisTimeout = 30                   seconds
+       --aegis / --noaegis                 CLI
+
+4.3  Everything the gate needs is ALREADY IN MEMORY at line 1214. No extra
+     network calls:
+       - clone dir            config.fetch.clone_dir.join(base.package_base())
+       - .SRCINFO             self.srcinfos
+       - the diff             aur_fetch, config.fetch.diff_dir
+       - previous PKGBUILD    the clone's HEAD~ (aur_fetch keeps the repo)
+       - AUR RPC metadata     raur::Package in the resolver Cache — carries
+                              Maintainer, NumVotes, Popularity, OutOfDate,
+                              FirstSubmitted, LastModified
+
+4.4  Presentation. Print findings in paru's own style via
+     fmt.rs::print_indent, severity-coloured, grouped per package, BEFORE
+     the "Proceed to review?" prompt at install.rs:1198 — so the review the
+     user is about to do is informed rather than blind.
+
+4.5  Policy.
+       Block -> drop that package AND everything depending on it from the
+                build set, or abort the whole transaction (configurable).
+       Warn  -> prompt.
+       Allow -> silent.
+     Binary missing, timeout, or malformed output -> FAIL OPEN, but print a
+     loud "N packages went unscanned" line. Never silently skip.
+     Must work with no network (static scan only, no OSV lookups).
+
+
+5. LATER GATES, IN VALUE ORDER
+------------------------------
+G4  post-build, pre-install. Cheap, high value, no new infrastructure.
+    Slot: right before do_install (install.rs:364). Inspect the produced
+    .pkg.tar.zst:
+      - pacman hooks in /usr/share/libalpm/hooks — silent root exec on
+        EVERY future pacman transaction
+      - setuid/setgid bits
+      - .INSTALL present when the previous version had none
+      - files outside /usr /etc /opt, especially /home /root
+      - /etc/ld.so.preload, /etc/sudoers.d, PAM modules, systemd units
+      - file-list diff against `pacman -Ql <pkg>` for the installed version
+    No PKGBUILD text scan can produce any of this.
+
+G2  post-extract. Once src/ exists, point the EXISTING aegis scanners at it:
+      - lockfiles inside the tarball -> OSV/EPSS/KEV (`aegis ci`)
+      - `aegis analyze` AST capability scan + taint + secrets
+      - for .deb sources (google-chrome), scan control.tar maintainer
+        scripts even though the PKGBUILD only extracts data.tar
+    Reuses aegis-rs crates (aegis-lockfile, aegis-ast, aegis-heuristics)
+    if the gate is ever moved in-process.
+
+G3  build sandbox. Highest effort. bwrap or systemd-run --user with a
+    private netns; log egress via nftables in that ns. Policy must be an
+    ecosystem allowlist, not deny-all — flyctl legitimately runs
+    `go generate ./...` which downloads modules, and BUILDENV has check on
+    so upstream test suites run too.
+
+
+6. SUGGESTED ORDER
+------------------
+  1. aegis-cli: --json + stdin batch mode + new AURPackage fields
+  2. aegis-cli: diff-aware rules + tests
+  3. paru: src/aegis.rs + config/CLI flags
+  4. paru: wire at install.rs:1214, findings printer, block/warn policy
+  5. paru: G4 package inspection before do_install
+
+Items 1-2 are independent of paru and can land first on their own.
+
+
+7. THINGS NOT TO DO
+-------------------
+- Do not add an in-tree dependency between paru and either aegis repo.
+  Subprocess + JSON only, at least until the scanner is ported to a Rust
+  crate.
+- Do not gate on the process exit code. Per-package verdicts only.
+- Do not fail closed on scanner errors. A flaky scanner must not brick
+  every install; print loudly instead.
+- Do not move the gate later in the pipeline "for convenience". After
+  line 1216 the PKGBUILD has already had a chance to run.
