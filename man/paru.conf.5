@@ -223,6 +223,18 @@ cache to be refreshed every time, while setting this to -1 will cause the cache
 to never be refreshed. Defaults to 7.
 
 .TP
+.B ParallelBuild = N
+Build up to N AUR packages at the same time. Only packages that do not depend
+on each other are built concurrently, and each build is given nproc/N cores so
+that N builds do not oversubscribe the machine. Installing stays serialised.
+Defaults to 1. Ignored when building in a chroot.
+
+.TP
+.B ParallelDownload = N
+Fetch the sources of up to N packages at the same time, before building
+starts. Defaults to 0, meaning use the same value as ParallelBuild.
+
+.TP
 .B PacmanConf = path/to/pacman.conf
 The pacman config file to use.
 

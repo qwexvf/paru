@@ -665,6 +665,27 @@ another package, install all the packages in the install queue.
 Always install AUR packages immediately after building them.
 
 .TP
+.B \-\-parallelbuild <n>
+Build up to n AUR packages at the same time. Packages are grouped into
+dependency levels, and only packages within the same level, which by
+definition do not depend on each other, are built concurrently. Each
+concurrent build is given nproc/n cores via MAKEFLAGS, CARGO_BUILD_JOBS and
+GOMAXPROCS so that n builds do not oversubscribe the machine. Installing is
+always serialised, since pacman holds a global database lock. Defaults to 1,
+which builds one package at a time as usual. Has no effect with
+.BR \-\-chroot ,
+as a single chroot cannot be shared by concurrent builds.
+
+.TP
+.B \-\-paralleldownload <n>
+Fetch and checksum-verify the sources of up to n packages at the same time,
+before any building starts. Downloads are network bound rather than CPU
+bound, so this is usually worth setting higher than
+.BR \-\-parallelbuild .
+Defaults to 0, meaning use the same value as
+.BR \-\-parallelbuild .
+
+.TP
 .B \-\-rebuild [yes|no|all|tree]
 Always build target packages even when a copy is available in cache. If all is
 selected then all packages are rebuilt, not only targets. If tree is selected then
