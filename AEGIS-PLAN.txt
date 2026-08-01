@@ -46,27 +46,61 @@ caller currently populates. The diff-aware rules below are what it is for.
 2. WHY A GATE AND WHERE IT GOES
 -------------------------------
 Timeline of paru's install path, and which steps execute untrusted code.
-Line numbers are src/install.rs in this fork.
+Call sites in src/install.rs. ANCHOR ON SYMBOL NAMES, NOT LINE NUMBERS —
+the first revision of this doc had every number wrong and they drift on
+every edit. Numbers below verified at 3b715e6.
 
-  1214  download_pkgbuilds     git fetch from AUR + parse .SRCINFO
-                               -> no exec on the AUR path.
-                               -> DOES exec for -B / pkgbuild-repo targets:
-                                  `makepkg --printsrcinfo` sources the file.
-  1216  pre_build_command      the user's own hook. Not untrusted.
-  1245  review                 spawns $PAGER/bat/$EDITOR on hostile input. Low.
-  1288  check_pgp_keys         gpg --recv-keys. No exec.
-  1292  repo_install           pacman -S from signed repos. Safe.
-  ~948  prefetch_sources       makepkg --verifysource. SOURCES THE PKGBUILD.
-  loop  build stages           makepkg -o (pkgver, prepare), -fe (build,
-                               check, package). FULL ARBITRARY EXEC.
-  364   do_install             pacman -U, runs .install scripts AS ROOT.
+  1147  pkgbuild_repos.refresh   -B / pkgbuild-repo ONLY, and only under -y.
+                                 -> pkgbuild.rs:413 generate_srcinfos
+                                 -> pkgbuild.rs:179 makepkg --printsrcinfo
+                                 SOURCES THE PKGBUILD. ARBITRARY EXEC.
+                                 See 2.1 — this is BEFORE the gate slot.
+  1331  "Proceed to review?"     prompt. Fires BEFORE the PKGBUILDs are on
+                                 disk, so findings cannot precede it.
+  1346  download_pkgbuilds       git fetch from AUR + parse .SRCINFO.
+                                 No exec on the AUR path.
+  1352  pre_build_command        the user's own hook. Not untrusted.
+  1377  review                   spawns $PAGER/bat/$EDITOR on hostile input.
+                                 Low.
+  1420  check_pgp_keys           gpg --recv-keys. No exec.
+  1424  repo_install             pacman -S from signed repos. Safe.
+  1066  prefetch_sources         makepkg --verifysource. SOURCES THE PKGBUILD.
+                                 (defined at 858 — the call is what orders it)
+  loop  build stages             makepkg -o (pkgver, prepare), -fe (build,
+                                 check, package). FULL ARBITRARY EXEC.
+   373  do_install               pacman -U, runs .install scripts AS ROOT.
+                                 (called at 723 / 1100 / 1248)
 
-=> Gate slot is immediately after line 1214 and before line 1216.
-   That is the last point where every PKGBUILD is on disk and nothing
-   has run yet.
+=> Gate slot for the AUR path: after download_pkgbuilds (1346), before
+   pre_build_command (1352). Last point where every AUR PKGBUILD is on
+   disk and nothing has run.
+
+   This is also before review() at 1377, so findings still reach the user
+   ahead of the actual file review. It is NOT before the "Proceed to
+   review?" prompt at 1331 — that fires 15 lines earlier, when the
+   PKGBUILDs do not yet exist. See 4.4.
+
+2.1  THE -B HOLE — UNRESOLVED, DECIDE BEFORE IMPLEMENTING
+     For pkgbuild-repo targets, `makepkg --printsrcinfo` has already
+     sourced the PKGBUILD at 1147, roughly 200 lines before the gate.
+     A gate at 1346 is worthless for that path — the code already ran.
+
+     Options:
+       a) Scope -B / pkgbuild-repo out of v1. Document it loudly. The AUR
+          path is the common case and the one under active attack.
+       b) Second gate immediately before 1147, scanning the pkgbuild-repo
+          working trees. Different input shape (no AUR RPC metadata, no
+          previous revision from a clone) so it is not a copy-paste of the
+          AUR gate.
+       c) Make refresh() parse .SRCINFO without makepkg where one already
+          exists. Only helps when .SRCINFO is committed, which for a
+          hostile repo it may not be. Weakest option.
+
+     Recommendation: (a) for v1, (b) as follow-up. Do not ship a gate that
+     silently does nothing for a whole target class.
 
 Note: paru's devel/-git update check (devel.rs:253 ls_remote_internal) uses
-`git ls-remote` only. It does NOT run pkgver(). Don't gate there.
+`git ls-remote` only. It does NOT run pkgver(). Don't gate there. Verified.
 
 
 3. AEGIS-CLI CHANGES NEEDED
@@ -134,6 +168,103 @@ Note: paru's devel/-git update check (devel.rs:253 ls_remote_internal) uses
 
      Table tests go in internal/domain/aur_test.go, which already exists.
 
+     NOTE: every rule above keys on PROVENANCE — who published, from what
+     host, at what version. 3.6 is the case that shows why provenance
+     alone is not enough.
+
+3.5  CONTENT RULES. Not diff-aware, not provenance. These read what the
+     PKGBUILD actually does. Implement these FIRST — they are cheaper than
+     3.4 and rule 1 alone stops the 3.6 attack.
+
+       privilege-escalation-in-build  CRITICAL. sudo / doas / pkexec / su
+                                      appearing anywhere in a PKGBUILD
+                                      function body. makepkg refuses to run
+                                      as root by design, so a PKGBUILD that
+                                      escalates has no legitimate reason to.
+                                      One regex, near-zero false positives.
+                                      HIGHEST VALUE RULE IN THIS DOCUMENT.
+                                      Worse under paru specifically: paru
+                                      keeps a sudo loop alive across the
+                                      build, so `sudo` in a build function
+                                      does not even prompt.
+       binary-in-source               CRITICAL. A source=() entry with no
+                                      URL scheme (a file committed into the
+                                      AUR repo) whose first bytes are ELF
+                                      \x7fELF / PE "MZ" / Mach-O / a
+                                      shebang. Must sniff MAGIC BYTES. See
+                                      the binary_dropper note in 3.7 for why
+                                      extension matching is not enough.
+       checksum-count-mismatch        HIGH. len(source) != len(sha256sums)
+                                      (or the b2/md5 equivalent). Means at
+                                      least one source has no integrity
+                                      anchor. Cheap, purely structural.
+                                      Worth confirming how makepkg itself
+                                      handles the mismatch — it may refuse —
+                                      but the anomaly is trivially
+                                      detectable either way.
+       local-binary-added             HIGH, diff-aware. A new non-text file
+                                      appears in the AUR repo between
+                                      revisions. Needs the git tree, not
+                                      just PKGBUILD text.
+
+3.6  CASE STUDY: pgadmin4-server b7de293 (2026-07-29) — CURRENTLY MISSED
+     Real AUR compromise. Use it as the fixture for 3.5. Reproduce with:
+
+       git clone https://aur.archlinux.org/pgadmin4-server.git
+       git fetch origin b7de293a7be6b85925884436127332bf82ecc2eb
+       git show b7de293
+
+     The commit is unreachable from master (removed after discovery) but
+     the object is still served. Current HEAD is clean.
+
+     Commit "Fix build" by lzx3in <lzx3in@qunle.cc> did three things:
+       - added 'parser' to source=() — a LOCAL file, no URL, committed
+         straight into the AUR repo: 43,640-byte stripped x86-64 ELF PIE
+       - added `sudo "$srcdir/parser"` as the first line of build()
+       - left sha256sums at 2 entries for 3 sources, so the binary has no
+         integrity check at all
+
+     MEASURED, not assumed — `aegis aur scan` on the malicious tree and on
+     the preceding clean commit d0b7030 differ only in the directory name:
+
+       $ diff <(aegis aur scan ./clean) <(aegis aur scan ./mal)
+       1c1
+       < [aegis] WARN clean
+       ---
+       > [aegis] WARN mal
+
+     Both return WARN with the same three foreign-toolchain findings about
+     `yarn install` and `pip install` — which are legitimate here. So the
+     scanner does not merely miss the attack; its noise is identical on the
+     clean revision, which trains the user to dismiss the prompt. Under the
+     4.5 policy below, warn = prompt, and Enter installs it.
+
+     All seven 3.4 rules also miss it:
+       sha-changed-without-pkgver  checksums did not change
+       new-source-host             no host added; 'parser' is a local file
+       install-field-added         no install= field
+       maintainer-changed          SAME maintainer on every commit since
+                                   2025 — eight months of clean history
+       mutable-source-ref          no tag archive
+       vcs-no-checksums            not a VCS package
+       typosquat                   real, long-lived package name
+
+     The lesson for 3.4: this doc assumed the tell would be provenance.
+     Here provenance was spotless and the entire signal was in the content
+     — a sudo call and an opaque blob. Both axes are needed.
+
+3.7  BUG FOUND WHILE TESTING 3.6 — aegis-rs binary_dropper
+     crates/aegis-heuristics/src/binary_dropper.rs keys on the filename
+     EXTENSION (see the doc comment at line 13). The pgadmin payload is
+     named `parser` with no extension, so the check cannot fire; running
+     `aegis analyze` on the malicious tree returns "safe (score 0)".
+
+     This is an ecosystem-independent defect, not an AUR one — an
+     extensionless dropper evades it in npm and PyPI too. Fix by sniffing
+     magic bytes and keeping the extension list only as a fast path. Track
+     it in aegis-rs, not here, but 3.5's binary-in-source must not repeat
+     the mistake.
+
 
 4. PARU-SIDE CHANGES NEEDED
 ---------------------------
@@ -146,29 +277,70 @@ Note: paru's devel/-git update check (devel.rs:253 ls_remote_internal) uses
        AegisTimeout = 30                   seconds
        --aegis / --noaegis                 CLI
 
-4.3  Everything the gate needs is ALREADY IN MEMORY at line 1214. No extra
-     network calls:
+4.3  Almost everything the gate needs is ALREADY IN MEMORY after
+     download_pkgbuilds (1346). No extra network calls:
        - clone dir            config.fetch.clone_dir.join(base.package_base())
+                              BUT ONLY for Base::Aur. Base::Pkgbuild resolves
+                              through config.pkgbuild_repos.repo(..).base(..)
+                              .path instead (see 1355-1361). The 3.2 batch
+                              schema needs a source-kind field or -B entries
+                              will point at a directory that does not exist.
        - .SRCINFO             self.srcinfos
        - the diff             aur_fetch, config.fetch.diff_dir
        - previous PKGBUILD    the clone's HEAD~ (aur_fetch keeps the repo)
        - AUR RPC metadata     raur::Package in the resolver Cache — carries
                               Maintainer, NumVotes, Popularity, OutOfDate,
-                              FirstSubmitted, LastModified
+                              FirstSubmitted, LastModified. Confirmed: paru
+                              already reads pkg.maintainer / pkg.out_of_date
+                              in download.rs and info.rs.
+
+     NOT in memory — prev_maintainer. The AUR RPC returns only the CURRENT
+     maintainer. Detecting maintainer-changed (3.4) requires persisting the
+     maintainer at install time and diffing on the next run. That is new
+     local state this plan does not otherwise need. Options: a small JSON
+     beside the clone, or reuse paru's devel info store. Decide before
+     implementing 3.4, or ship maintainer-changed as a no-op until the
+     second install of a package.
 
 4.4  Presentation. Print findings in paru's own style via
-     fmt.rs::print_indent, severity-coloured, grouped per package, BEFORE
-     the "Proceed to review?" prompt at install.rs:1198 — so the review the
-     user is about to do is informed rather than blind.
+     fmt.rs::print_indent, severity-coloured, grouped per package.
+
+     Slot: after download_pkgbuilds (1346), before review() (1377). That is
+     the earliest possible point — the PKGBUILDs do not exist on disk any
+     sooner.
+
+     CORRECTION to the first revision of this doc: findings CANNOT precede
+     the "Proceed to review?" prompt. That prompt is at 1331, fifteen lines
+     before the PKGBUILDs are fetched. The intent still holds — that prompt
+     is only the gateway into the pager, and the actual review() call is at
+     1377 — so the user is still informed before reading anything.
+
+     If findings genuinely must precede the prompt, the only way is to move
+     download_pkgbuilds above 1331. That reorders paru's flow and is a
+     bigger change than this gate warrants. Not recommended.
 
 4.5  Policy.
-       Block -> drop that package AND everything depending on it from the
-                build set, or abort the whole transaction (configurable).
+       Block -> abort the whole transaction. See the note below before
+                implementing the selective-drop variant.
        Warn  -> prompt.
        Allow -> silent.
      Binary missing, timeout, or malformed output -> FAIL OPEN, but print a
      loud "N packages went unscanned" line. Never silently skip.
      Must work with no network (static scan only, no OSV lookups).
+
+     On "drop the package AND its dependents": by 1346 resolution is done
+     and actions.build is an ordered graph. Removing one package means
+     recomputing reverse deps across it and re-checking that the remainder
+     still resolves. That is real work and a real source of bugs. Abort is
+     honest, cheap, and correct — make it the default and treat selective
+     drop as a later opt-in.
+
+     On warn fatigue: see 3.6. A gate whose WARN output is byte-identical
+     between a clean and a backdoored revision is worse than no gate,
+     because it teaches the user that the prompt means nothing. Before
+     shipping, run the scanner over a few hundred real AUR PKGBUILDs and
+     measure how many produce findings. If the common case is not "silent",
+     the rules need tightening, not the policy.
 
 
 5. LATER GATES, IN VALUE ORDER
@@ -202,13 +374,40 @@ G3  build sandbox. Highest effort. bwrap or systemd-run --user with a
 
 6. SUGGESTED ORDER
 ------------------
-  1. aegis-cli: --json + stdin batch mode + new AURPackage fields
-  2. aegis-cli: diff-aware rules + tests
-  3. paru: src/aegis.rs + config/CLI flags
-  4. paru: wire at install.rs:1214, findings printer, block/warn policy
-  5. paru: G4 package inspection before do_install
+  0. BLOCKER — commit the AUR scanner. Everything in section 1 currently
+     exists only as untracked files in a dirty aegis-cli working tree:
+       ?? internal/domain/aur.go        ?? internal/usecase/aur_gate.go
+       ?? internal/domain/aur_test.go   ?? internal/usecase/aur_gate_test.go
+       ?? internal/infra/aursource/
+       ?? internal/infra/pmwrapper/aurhelper.go
+       ?? internal/interface/cli/aur_command.go
+       ?? internal/presenter/cli/aur_render.go
+        M cmd/aegis/main.go  M internal/domain/spec.go
+        M internal/interface/cli/root.go
+     A `git checkout` deletes all of it. Commit before anything else.
 
-Items 1-2 are independent of paru and can land first on their own.
+     Decide at the same time WHERE it lives. As of 2026-08-01 the
+     qwexvf/aegis-cli repo's `main` is the RUST tree; the Go tree is frozen
+     on branch `old` and documented as unmaintained. So section 3 as written
+     asks for new feature work on a frozen branch. Either:
+       a) land the AUR work on `old` and accept it as a maintained
+          exception, or
+       b) port ScanPKGBUILD to aegis-rs as a new crate (it is pure, no I/O
+          — the easiest possible port) and drop the Go path.
+     (b) is the better long-term answer and also kills the subprocess
+     boundary eventually. (a) is faster. Pick one and say so here.
+
+  1. aegis-cli: 3.5 content rules + tests, using 3.6 as the fixture.
+     Moved ahead of everything else: privilege-escalation-in-build is one
+     regex and stops a real, current attack that nothing else catches.
+  2. aegis-cli: --json + stdin batch mode + new AURPackage fields
+  3. aegis-cli: 3.4 diff-aware rules + tests
+  4. paru: src/aegis.rs + config/CLI flags
+  5. paru: wire after download_pkgbuilds, findings printer, block/warn
+     policy. Resolve 2.1 (-B hole) first.
+  6. paru: G4 package inspection before do_install
+
+Items 1-3 are independent of paru and can land first on their own.
 
 
 7. THINGS NOT TO DO
@@ -220,4 +419,11 @@ Items 1-2 are independent of paru and can land first on their own.
 - Do not fail closed on scanner errors. A flaky scanner must not brick
   every install; print loudly instead.
 - Do not move the gate later in the pipeline "for convenience". After
-  line 1216 the PKGBUILD has already had a chance to run.
+  pre_build_command the PKGBUILD has already had a chance to run.
+- Do not cite line numbers as the anchor. The first revision of this doc
+  had every one of them wrong. Grep for the symbol.
+- Do not assume the attack shows up in provenance. See 3.6 — eight months
+  of clean history, same maintainer, no host change, and the payload was a
+  sudo call plus a committed blob.
+- Do not ship a rule set whose output is the same on clean and malicious
+  revisions. That is measurably worse than no gate.
