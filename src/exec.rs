@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use log::debug;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use signal_hook::consts::signal::*;
 use signal_hook::flag as signal_flag;
 use std::sync::LazyLock;
@@ -240,6 +241,112 @@ pub fn makepkg_dest<S: AsRef<OsStr>>(
 
 pub fn makepkg<S: AsRef<OsStr>>(config: &Config, dir: &Path, args: &[S]) -> Result<Status> {
     makepkg_dest(config, dir, args, None)
+}
+
+/// Per-invocation overrides for [`makepkg_streamed`]. Defaults reproduce
+/// what the sync `makepkg` does.
+#[derive(Default)]
+pub struct MakepkgOpts<'a> {
+    /// Replaces config.makepkg_conf. Used to cap MAKEFLAGS per job.
+    pub conf: Option<&'a Path>,
+    pub pkgdest: Option<&'a str>,
+    pub env: &'a [(String, String)],
+}
+
+fn new_makepkg_async<S: AsRef<OsStr>>(
+    config: &Config,
+    dir: &Path,
+    args: &[S],
+    opts: &MakepkgOpts<'_>,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&config.makepkg_bin);
+
+    match (opts.conf, &config.makepkg_conf) {
+        (Some(path), _) => {
+            cmd.arg("--config").arg(path);
+        }
+        (None, Some(mconf)) => {
+            cmd.arg("--config").arg(mconf);
+        }
+        (None, None) => {}
+    }
+
+    if let Some(dest) = opts.pkgdest {
+        cmd.env("PKGDEST", dest);
+    }
+    for (k, v) in opts.env {
+        cmd.env(k, v);
+    }
+
+    cmd.args(&config.mflags).args(args).current_dir(dir);
+    cmd
+}
+
+/// makepkg with stdout+stderr captured rather than inherited, and no
+/// stdin. Concurrent jobs can't share the terminal, so anything that runs
+/// more than one makepkg at a time has to go through this instead of
+/// [`makepkg`]. Returns the exit status plus the merged output so the
+/// caller can print it once the job is done.
+///
+/// Signal handling is deliberately left alone here: the sync path flips a
+/// global to defer SIGINT, which is not safe to do from N concurrent
+/// tasks. Ctrl-C therefore kills the whole process group, which is the
+/// behaviour we want for a batch prefetch anyway.
+/// Hands every output line to `on_line` as it arrives. That is what drives
+/// the live worker view.
+///
+/// Note curl writes its download meter with \r and no newline, so download
+/// progress does *not* arrive here line by line — it lands as one long
+/// line when the transfer ends. Byte counters come from watching the
+/// `.part` file instead.
+pub async fn makepkg_streamed<S: AsRef<OsStr>>(
+    config: &Config,
+    dir: &Path,
+    args: &[S],
+    opts: &MakepkgOpts<'_>,
+    mut on_line: impl FnMut(&str),
+) -> Result<(Status, String)> {
+    let mut cmd = new_makepkg_async(config, dir, args, opts);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    debug!("running command: {:?}", cmd.as_std());
+
+    let mut child = cmd.spawn().with_context(|| command_err(cmd.as_std()))?;
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+
+    let mut merged = String::new();
+    let mut out_done = false;
+    let mut err_done = false;
+
+    while !(out_done && err_done) {
+        let line = tokio::select! {
+            res = stdout.next_line(), if !out_done => match res {
+                Ok(Some(line)) => Some(line),
+                _ => { out_done = true; None }
+            },
+            res = stderr.next_line(), if !err_done => match res {
+                Ok(Some(line)) => Some(line),
+                _ => { err_done = true; None }
+            },
+        };
+
+        if let Some(line) = line {
+            on_line(&line);
+            merged.push_str(&line);
+            merged.push('\n');
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .with_context(|| command_err(cmd.as_std()))?;
+
+    Ok((Status(status.code().unwrap_or(1)), merged))
 }
 
 pub fn makepkg_output_dest<S: AsRef<OsStr>>(

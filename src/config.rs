@@ -441,6 +441,15 @@ pub struct Config {
     #[default = 7]
     pub completion_interval: u64,
 
+    // how many packages build at once. 1 keeps the old fully-serial
+    // behaviour. Each build gets nproc/parallel_build cores.
+    #[default = 1]
+    pub parallel_build: usize,
+
+    // how many sources download at once. 0 means "same as parallel_build".
+    // Downloads are network bound, so this usually wants to be higher.
+    pub parallel_download: usize,
+
     pub help: bool,
     pub version: bool,
 
@@ -1116,6 +1125,8 @@ then initialise it with:
             "SearchBy" => self.search_by = ConfigEnum::from_str(key, value?.as_str())?,
             "Limit" => self.limit = value?.parse()?,
             "CompletionInterval" => self.completion_interval = value?.parse()?,
+            "ParallelBuild" => self.parallel_build = value?.parse()?,
+            "ParallelDownload" => self.parallel_download = value?.parse()?,
             "PacmanConf" => self.pacman_conf = Some(value?),
             "MakepkgConf" => self.makepkg_conf = Some(value?),
             "DevelSuffixes" => {

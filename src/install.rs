@@ -21,6 +21,7 @@ use crate::fmt::{print_indent, print_install, print_install_verbose};
 use crate::keys::check_pgp_keys;
 use crate::pkgbuild::PkgbuildRepo;
 use crate::resolver::{flags, resolver};
+use crate::tui;
 use crate::upgrade::{get_upgrades, Upgrades};
 use crate::util::{ask, repo_aur_pkgs, split_repo_aur_targets};
 use crate::{args, exec, news, print_error, printtr, repo};
@@ -31,9 +32,12 @@ use alpm_utils::{DbListExt, Targ};
 use ansiterm::Style;
 use anyhow::{bail, ensure, Context, Result};
 use aur_depends::{Actions, Base, Conflict, DepMissing, RepoPackage};
+use futures::stream::{self, StreamExt};
+use indicatif::{ProgressBar, ProgressStyle};
 use log::debug;
 use raur::Cache;
 use srcinfo::{ArchVecs, Srcinfo};
+use tempfile::NamedTempFile;
 use tr::tr;
 
 #[derive(Copy, Clone, Debug)]
@@ -72,6 +76,10 @@ struct Installer {
     devel_info: DevelInfo,
     new_devel_info: DevelInfo,
     built: Vec<String>,
+    // bases already built by the parallel prebuild stage, keyed by pkgbase:
+    // (pkgname -> built package path, version). The serial loop picks these
+    // up instead of running makepkg again.
+    prebuilt: HashMap<String, (HashMap<String, String>, String)>,
 }
 
 pub async fn install(config: &mut Config, targets_str: &[String]) -> Result<()> {
@@ -121,6 +129,7 @@ impl Installer {
             devel_info: DevelInfo::default(),
             new_devel_info: DevelInfo::default(),
             built: Vec::new(),
+            prebuilt: HashMap::new(),
         }
     }
 
@@ -703,17 +712,7 @@ impl Installer {
         base: &mut Base,
         repo: Option<(&str, &str)>,
     ) -> Result<()> {
-        let dir = match base {
-            Base::Aur(_) => config.build_dir.join(base.package_base()),
-            Base::Pkgbuild(c) => config
-                .pkgbuild_repos
-                .repo(&c.repo)
-                .unwrap()
-                .base(config, &c.srcinfo.base.pkgbase)
-                .unwrap()
-                .path
-                .clone(),
-        };
+        let dir = base_dir(config, base);
 
         let pkgdest = repo.map(|r| r.1);
         let build = base.build();
@@ -778,7 +777,16 @@ impl Installer {
             ));
         }
 
-        let (mut pkgdest, version) = if build {
+        let (mut pkgdest, version) = if let Some((pkgdests, version)) =
+            self.prebuilt.remove(base.package_base())
+        {
+            // already built by the parallel prebuild stage — only the
+            // bookkeeping is left.
+            let debug_paths = self.debug_paths(config, base, &pkgdests)?;
+            self.add_pkg(config, base, repo, &pkgdests, &debug_paths)?;
+            self.queue_install(base, &pkgdests, &debug_paths);
+            (pkgdests, version)
+        } else if build {
             self.build_pkgbuild(config, base, repo, &dir)?
         } else {
             printtr!("{}: parsing pkg list...", base);
@@ -837,6 +845,196 @@ impl Installer {
         Ok(())
     }
 
+    /// Download and checksum-verify every base's sources up front, N at a
+    /// time, before the serial build loop starts. The loop's own
+    /// --verifysource then finds a populated SRCDEST and returns almost
+    /// immediately, so a slow download for one package no longer blocks
+    /// the build of an unrelated one.
+    ///
+    /// Failures are reported but not fatal — the build loop re-runs
+    /// --verifysource for real and will fail there with proper context.
+    ///
+    /// Note this sources each PKGBUILD, which executes its top-level bash.
+    /// Anything that gates on PKGBUILD content has to run before this.
+    async fn prefetch_sources(&self, config: &Config, build: &[Base]) -> Result<()> {
+        let jobs = if config.parallel_download > 0 {
+            config.parallel_download
+        } else {
+            config.parallel_build
+        };
+        if jobs <= 1 || config.chroot || build.len() < 2 {
+            return Ok(());
+        }
+
+        let targets: Vec<(String, PathBuf)> = build
+            .iter()
+            .filter(|b| b.build())
+            .map(|b| (b.to_string(), base_dir(config, b)))
+            .collect();
+
+        if targets.len() < 2 {
+            return Ok(());
+        }
+
+        let mut args = vec!["--verifysource", "-Af"];
+        if !config.keep_src {
+            args.push("-Cc");
+        }
+
+        let reporter = Reporter::new(&tr!("downloading sources"), targets.clone());
+        // This must be dropped before finish(): the render loop ends when
+        // the last sender goes away, and a live Handle is a sender.
+        let owned_handle = reporter.handle();
+        let handle = owned_handle.as_ref();
+
+        let args = &args;
+        let opts = exec::MakepkgOpts::default();
+        let opts = &opts;
+
+        let results: Vec<(String, Result<()>)> = stream::iter(targets.into_iter().enumerate())
+            .map(|(index, (name, dir))| {
+                let report = JobReport { handle, index };
+                let reporter = &reporter;
+                async move {
+                    let res = run_makepkg(
+                        config,
+                        &dir,
+                        args,
+                        opts,
+                        report,
+                        tr!("failed to prefetch sources for '{}'", name),
+                    )
+                    .await;
+                    reporter.job_done(index, &name, res.is_ok());
+                    (name, res)
+                }
+            })
+            .buffer_unordered(jobs)
+            .collect()
+            .await;
+
+        drop(owned_handle);
+        for line in reporter.finish().await {
+            println!("  {}", line);
+        }
+
+        for (_, res) in results {
+            if let Err(e) = res {
+                print_error(config.color.error, e);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Run makepkg for every base in one dependency level concurrently,
+    /// up to `parallel_build` at a time. Results land in `self.prebuilt`.
+    ///
+    /// This does not touch alpm or the install queue — the serial loop
+    /// still owns all of that. It only produces the package files, which
+    /// makes `needs_build` return false when the loop gets there, so the
+    /// loop skips straight to the bookkeeping.
+    ///
+    /// Skipped in chroot mode: one chroot can't be shared by concurrent
+    /// builds, that needs per-worker copies.
+    async fn prebuild_level(
+        &mut self,
+        config: &Config,
+        build: &[Base],
+        level: &[usize],
+        pkgdest: Option<&str>,
+    ) {
+        let jobs = config.parallel_build;
+        if jobs <= 1 || config.chroot || level.len() < 2 {
+            return;
+        }
+
+        let targets: Vec<&Base> = level
+            .iter()
+            .map(|&i| &build[i])
+            .filter(|b| b.build())
+            .collect();
+
+        if targets.len() < 2 {
+            return;
+        }
+
+        let cores = core_budget(jobs.min(targets.len()));
+        let conf = match makepkg_conf_with_jobs(config, cores) {
+            Ok(f) => f,
+            Err(e) => {
+                print_error(config.color.error, e);
+                return;
+            }
+        };
+
+        let env = vec![
+            ("CARGO_BUILD_JOBS".to_string(), cores.to_string()),
+            ("GOMAXPROCS".to_string(), cores.to_string()),
+        ];
+
+        println!(
+            "{} {}",
+            config.color.action.paint("::"),
+            config.color.bold.paint(tr!(
+                "Building {n} packages, {jobs} at a time (-j{cores} each)...",
+                n = targets.len(),
+                jobs = jobs.min(targets.len()),
+                cores = cores
+            ))
+        );
+
+        let rows: Vec<(String, PathBuf)> = targets
+            .iter()
+            .map(|b| (b.to_string(), base_dir(config, b)))
+            .collect();
+        let reporter = Reporter::new(&tr!("building"), rows);
+        // dropped before finish() — see prefetch_sources.
+        let owned_handle = reporter.handle();
+        let handle = owned_handle.as_ref();
+
+        let opts = exec::MakepkgOpts {
+            conf: Some(conf.path()),
+            pkgdest,
+            env: &env,
+        };
+        let opts = &opts;
+        let keep_src = config.keep_src;
+
+        type Built = (String, HashMap<String, String>, String);
+        let results: Vec<Result<Built>> = stream::iter(targets.into_iter().enumerate())
+            .map(|(index, base)| {
+                let report = JobReport { handle, index };
+                let reporter = &reporter;
+                let dir = base_dir(config, base);
+                async move {
+                    let res =
+                        build_one(config, base, &dir, pkgdest, keep_src, opts, report).await;
+                    reporter.job_done(index, &base.to_string(), res.is_ok());
+                    res
+                }
+            })
+            .buffer_unordered(jobs)
+            .collect()
+            .await;
+
+        drop(owned_handle);
+        for line in reporter.finish().await {
+            println!("  {}", line);
+        }
+
+        for res in results {
+            match res {
+                Ok((name, pkgdests, version)) => {
+                    self.prebuilt.insert(name, (pkgdests, version));
+                }
+                // Non-fatal: the serial loop re-runs this base for real and
+                // reports the failure with its full context there.
+                Err(e) => print_error(config.color.error, e),
+            }
+        }
+    }
+
     async fn build_install_pkgbuilds(
         &mut self,
         config: &mut Config,
@@ -867,24 +1065,35 @@ impl Installer {
             default_repo.map(|r| (r.name().to_string(), repo::file(r).unwrap().to_string()));
         drop(repo);
 
-        for base in build {
-            self.failed.push(base.clone());
-            let repo_server = repo_server
-                .as_ref()
-                .map(|(name, file)| (name.as_str(), file.as_str()));
+        self.prefetch_sources(config, build).await?;
 
-            let err = self.build_install_pkgbuild(config, base, repo_server);
+        // Bases in the same level have no dependency on each other, so they
+        // can be built concurrently. Levels are barriers: level N has to be
+        // built and installed before N+1 can start.
+        for level in build_levels(config, build) {
+            let pkgdest = repo_server.as_ref().map(|(_, file)| file.as_str());
+            self.prebuild_level(config, build, &level, pkgdest).await;
 
-            match err {
-                Ok(_) => {
-                    self.failed.pop().unwrap();
-                }
-                Err(e) => {
-                    if config.fail_fast {
+            for i in level {
+                let repo_server = repo_server
+                    .as_ref()
+                    .map(|(name, file)| (name.as_str(), file.as_str()));
+                let base = &mut build[i];
+                self.failed.push(base.clone());
+
+                let err = self.build_install_pkgbuild(config, base, repo_server);
+
+                match err {
+                    Ok(_) => {
                         self.failed.pop().unwrap();
-                        return Err(e);
                     }
-                    print_error(config.color.error, e);
+                    Err(e) => {
+                        if config.fail_fast {
+                            self.failed.pop().unwrap();
+                            return Err(e);
+                        }
+                        print_error(config.color.error, e);
+                    }
                 }
             }
         }
@@ -1808,6 +2017,311 @@ fn update_aur_list(config: &Config) {
     tokio::spawn(async move {
         let _ = update_aur_cache(&url, &dir, Some(interval)).await;
     });
+}
+
+/// Progress sink for a concurrent stage: the live worker view when there
+/// is a terminal to draw on, otherwise a single aggregate progress bar.
+enum Reporter {
+    Tui(tui::Ui),
+    Bar(ProgressBar),
+}
+
+impl Reporter {
+    fn new(title: &str, jobs: Vec<(String, PathBuf)>) -> Self {
+        let total = jobs.len();
+
+        if let Some(ui) = tui::Ui::start(title.to_string(), jobs) {
+            return Reporter::Tui(ui);
+        }
+
+        let template = format!(
+            " ({{pos:>{}}}/{{len}}) {{prefix:35!}} [{{wide_bar}}]",
+            total.to_string().len()
+        );
+        let pb = ProgressBar::new(total as u64);
+        if let Ok(style) = ProgressStyle::default_bar().template(&template) {
+            pb.set_style(style.progress_chars("-> "));
+        }
+        Reporter::Bar(pb)
+    }
+
+    fn handle(&self) -> Option<tui::Handle> {
+        match self {
+            Reporter::Tui(ui) => Some(ui.handle()),
+            Reporter::Bar(_) => None,
+        }
+    }
+
+    fn job_done(&self, index: usize, name: &str, ok: bool) {
+        match self {
+            Reporter::Tui(ui) => ui.handle().finished(index, ok),
+            Reporter::Bar(pb) => {
+                pb.set_prefix(name.to_string());
+                pb.inc(1);
+            }
+        }
+    }
+
+    /// Tear down and return summary lines to print on the normal terminal.
+    async fn finish(self) -> Vec<String> {
+        match self {
+            Reporter::Tui(ui) => ui.finish().await,
+            Reporter::Bar(pb) => {
+                pb.finish();
+                println!();
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Which worker row a makepkg invocation belongs to. A no-op when there is
+/// no live view.
+#[derive(Clone, Copy)]
+struct JobReport<'a> {
+    handle: Option<&'a tui::Handle>,
+    index: usize,
+}
+
+impl JobReport<'_> {
+    fn line(&self, line: &str) {
+        if let Some(handle) = self.handle {
+            handle.line(self.index, line);
+        }
+    }
+}
+
+/// Run one makepkg invocation, streaming its output to the worker view and
+/// turning a non-zero exit into an error that carries that output.
+async fn run_makepkg(
+    config: &Config,
+    dir: &Path,
+    args: &[&str],
+    opts: &exec::MakepkgOpts<'_>,
+    report: JobReport<'_>,
+    ctx: String,
+) -> Result<()> {
+    let (status, out) =
+        exec::makepkg_streamed(config, dir, args, opts, |line| report.line(line)).await?;
+
+    if status.success().is_err() {
+        bail!("{}:\n{}", ctx, out.trim());
+    }
+    Ok(())
+}
+
+/// The makepkg half of building one base: verify sources, extract and bump
+/// pkgver, read the package list, then build unless the packages are
+/// already on disk.
+///
+/// Deliberately takes no `&mut Installer` and never touches the install
+/// queue, so any number of these can be in flight at once. Everything that
+/// mutates shared state stays in the serial loop.
+///
+/// `parse_package_list` is a blocking call in the middle of an async fn.
+/// It costs ~100ms and these futures all share one task, so it stalls its
+/// siblings for that long. Not worth a spawn_blocking hop.
+async fn build_one(
+    config: &Config,
+    base: &Base,
+    dir: &Path,
+    pkgdest: Option<&str>,
+    keep_src: bool,
+    opts: &exec::MakepkgOpts<'_>,
+    report: JobReport<'_>,
+) -> Result<(String, HashMap<String, String>, String)> {
+    let mut args = vec!["--verifysource", "-Af"];
+    if !keep_src {
+        args.push("-Cc");
+    }
+    run_makepkg(
+        config,
+        dir,
+        &args,
+        opts,
+        report,
+        tr!("failed to download sources for '{}'", base),
+    )
+    .await?;
+
+    let mut args = vec!["-ofA"];
+    if !keep_src {
+        args.push("-C");
+    }
+    run_makepkg(
+        config,
+        dir,
+        &args,
+        opts,
+        report,
+        tr!("failed to build '{}'", base),
+    )
+    .await?;
+
+    let (pkgdests, version) = parse_package_list(config, dir, pkgdest)?;
+
+    if !base.packages().all(|p| pkgdests.contains_key(p)) {
+        bail!(tr!("package list does not match srcinfo"));
+    }
+
+    if needs_build(config, base, &pkgdests, &version) {
+        let mut args = vec!["-feA", "--noconfirm", "--noprepare", "--holdver"];
+        if !keep_src {
+            args.push("-c");
+        }
+        run_makepkg(
+            config,
+            dir,
+            &args,
+            opts,
+            report,
+            tr!("failed to build '{}'", base),
+        )
+        .await?;
+    }
+
+    Ok((base.package_base().to_string(), pkgdests, version))
+}
+
+/// Strip the version constraint off a dependency or provide string,
+/// leaving the bare package name.
+fn dep_name(dep: &str) -> &str {
+    dep.split(['=', '<', '>']).next().unwrap_or(dep)
+}
+
+/// Every dependency that has to be installed before makepkg can run for
+/// this base — runtime, make and (unless disabled) check deps.
+fn base_build_deps<'a>(config: &'a Config, base: &'a Base) -> Vec<&'a str> {
+    let mut deps = Vec::new();
+    match base {
+        Base::Aur(b) => {
+            for pkg in &b.pkgs {
+                deps.extend(pkg.pkg.depends.iter().map(|s| s.as_str()));
+                deps.extend(pkg.pkg.make_depends.iter().map(|s| s.as_str()));
+                if !config.no_check {
+                    deps.extend(pkg.pkg.check_depends.iter().map(|s| s.as_str()));
+                }
+            }
+        }
+        Base::Pkgbuild(b) => {
+            deps.extend(supported_deps(config, &b.srcinfo.base.makedepends));
+            if !config.no_check {
+                deps.extend(supported_deps(config, &b.srcinfo.base.checkdepends));
+            }
+            for pkg in &b.pkgs {
+                deps.extend(supported_deps(config, &pkg.pkg.depends));
+            }
+        }
+    }
+    deps
+}
+
+/// Split the build list into levels that can be built concurrently.
+///
+/// aur-depends already hands us a topologically ordered list, so one
+/// forward pass is enough: a base sits one level past the deepest base it
+/// depends on, and nothing in a level depends on anything else in it.
+/// Levels are barriers — everything in level N must be built *and
+/// installed* before level N+1 starts, because that is exactly what the
+/// dependency edge means.
+fn build_levels(config: &Config, build: &[Base]) -> Vec<Vec<usize>> {
+    let mut provider: HashMap<&str, usize> = HashMap::new();
+
+    for (i, base) in build.iter().enumerate() {
+        for name in base.packages() {
+            provider.insert(name, i);
+        }
+        match base {
+            Base::Aur(b) => {
+                for pkg in &b.pkgs {
+                    for p in &pkg.pkg.provides {
+                        provider.insert(dep_name(p), i);
+                    }
+                }
+            }
+            Base::Pkgbuild(b) => {
+                for pkg in &b.pkgs {
+                    for p in supported_deps(config, &pkg.pkg.provides) {
+                        provider.insert(dep_name(p), i);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut depth = vec![0usize; build.len()];
+    for (i, base) in build.iter().enumerate() {
+        let mut level = 0;
+        for dep in base_build_deps(config, base) {
+            if let Some(&j) = provider.get(dep_name(dep)) {
+                // only look back — the list is already topologically sorted,
+                // so a forward edge would mean a cycle, and following it
+                // would loop forever.
+                if j < i {
+                    level = level.max(depth[j] + 1);
+                }
+            }
+        }
+        depth[i] = level;
+    }
+
+    let mut levels: Vec<Vec<usize>> = Vec::new();
+    for (i, &d) in depth.iter().enumerate() {
+        if levels.len() <= d {
+            levels.resize_with(d + 1, Vec::new);
+        }
+        levels[d].push(i);
+    }
+    levels
+}
+
+/// Cores to hand each concurrent build. N builds each running -j$(nproc)
+/// would oversubscribe the machine by a factor of N.
+fn core_budget(jobs: usize) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    (cores / jobs.max(1)).max(1)
+}
+
+/// makepkg reads MAKEFLAGS out of makepkg.conf, which beats the
+/// environment, so capping per-build parallelism means handing makepkg a
+/// conf of our own that sources the real one and then overrides MAKEFLAGS.
+///
+/// Caveat: makepkg sources ~/.makepkg.conf *after* --config, so a MAKEFLAGS
+/// set there still wins and the cap is lost. Nothing we can do short of
+/// not using makepkg.
+fn makepkg_conf_with_jobs(config: &Config, cores: usize) -> Result<NamedTempFile> {
+    let base = config
+        .makepkg_conf
+        .as_deref()
+        .unwrap_or("/etc/makepkg.conf");
+
+    let mut file = tempfile::Builder::new()
+        .prefix("paru-makepkg-")
+        .suffix(".conf")
+        .tempfile()?;
+
+    writeln!(file, "source '{}'", base)?;
+    writeln!(file, "MAKEFLAGS=\"-j{}\"", cores)?;
+    file.flush()?;
+    Ok(file)
+}
+
+/// Where a base's PKGBUILD lives: the aur cache dir for AUR packages, the
+/// configured repo path for pkgbuild repos.
+fn base_dir(config: &Config, base: &Base) -> PathBuf {
+    match base {
+        Base::Aur(_) => config.build_dir.join(base.package_base()),
+        Base::Pkgbuild(c) => config
+            .pkgbuild_repos
+            .repo(&c.repo)
+            .unwrap()
+            .base(config, &c.srcinfo.base.pkgbase)
+            .unwrap()
+            .path
+            .clone(),
+    }
 }
 
 fn chroot(config: &Config) -> Chroot {

@@ -21,6 +21,7 @@ mod repo;
 mod search;
 mod stats;
 mod sync;
+mod tui;
 mod upgrade;
 mod util;
 
