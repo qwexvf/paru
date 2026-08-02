@@ -253,6 +253,43 @@ Note: paru's devel/-git update check (devel.rs:253 ls_remote_internal) uses
      Here provenance was spotless and the entire signal was in the content
      — a sudo call and an opaque blob. Both axes are needed.
 
+3.8  GIT HISTORY INTEGRITY — works on a FIRST install [DONE]
+     No stored state needed. These compare the attacker-writable git
+     history against the AUR's server-side FirstSubmitted, which the
+     maintainer cannot set, or against internal consistency.
+
+       commit-date-nonmonotonic  MEDIUM  commit timestamps move backwards
+                                         through history = forged dates
+       multiple-root-commits     MEDIUM  >1 root commit = spliced history
+       history-recently-wiped    HIGH    oldest commit is long after
+                                         FirstSubmitted AND itself recent
+                                         = force-pushed over the history
+
+     CALIBRATION, measured on 35 real AUR clones: all three fire on ZERO.
+     The naive form of the third rule (any FirstSubmitted vs oldest-commit
+     drift) fires on 11 of 35 — every one is the 2015 AUR3->AUR4 migration,
+     which reset git history while FirstSubmitted kept the original date.
+     All 11 have oldest_commit_age around 4070 days. Requiring the oldest
+     commit to ALSO be recent (<730d) excludes them and costs nothing:
+     a real wipe is recent by definition.
+     Thresholds: WIPE_DRIFT_DAYS=365, WIPE_RECENT_DAYS=730.
+
+     SCOPE — this is a DIFFERENT threat from 3.6. It catches repository
+     takeover (force-push, fabricated history), not a malicious commit
+     pushed by a legitimate maintainer. pgadmin4-server b7de293 trips none
+     of the three: its history was never touched, the attacker simply had
+     push access. Content rules (3.5) cover that. Both axes are needed.
+
+     REJECTED, measured: `RPC Maintainer` vs HEAD commit author fires on
+     22 of 35 — Maintainer is a username, the git author is a display name,
+     and co-maintainers make it worse. Not salvageable as a rule.
+
+     NOT YET VALIDATED: `RPC LastModified` vs the HEAD commit date. At gate
+     time paru has just fetched, so a divergence would be real (stale
+     mirror, MITM). Measuring it on local clones gives 6/35, but that is
+     only "you have not pulled" and is not a valid FP number. Measure at
+     gate time before shipping it.
+
 3.7  BUG FOUND WHILE TESTING 3.6 — aegis-rs binary_dropper
      crates/aegis-heuristics/src/binary_dropper.rs keys on the filename
      EXTENSION (see the doc comment at line 13). The pgadmin payload is
@@ -353,7 +390,12 @@ What is NOT done is listed at the end of this section.
        but it is a real gap, not a solved problem.
      - maintainer-changed. paru now sends `maintainer` in the payload, but
        nothing persists the PREVIOUS maintainer, so the rule cannot fire.
-       Needs local state (4.3).
+       Needs local state (4.3). NOTE its value is lower than this doc first
+       assumed: on pgadmin4-server the attacker took the package over
+       2025-09-29 and attacked 2026-07-29 — ten months later. The rule fires
+       on the HANDOVER, not the attack, so most users would see nothing at
+       attack time. Weight it by time-since-handover rather than treating
+       any change as HIGH. 3.8 landed instead, and needs no state at all.
      - No end-to-end test through a real `paru -S`. Verified: the exact JSON
        paru emits produces the right verdicts; classify()/report-parsing are
        unit tested; flags and paru.conf keys parse and reject bad values.
