@@ -177,6 +177,105 @@ pub fn gate(config: &Config, targets: &[Target<'_>]) -> Result<()> {
     Ok(())
 }
 
+/// Inspect BUILT packages just before `pacman -U` runs them.
+///
+/// This is the second gate. The first one reads the PKGBUILD, which a build
+/// can trivially outrun: fetch a payload from a legitimate host, or drop it
+/// from the .install script, and the text looks ordinary. Whatever the build
+/// actually produced has to appear in the package's own file list, and that
+/// is what this sees — pacman hooks, setuid bits, writes into a home
+/// directory, sudoers drop-ins, ld.so.preload.
+///
+/// Same policy and same fail-open contract as the source gate.
+pub fn gate_built(config: &Config, paths: &[String]) -> Result<()> {
+    if config.aegis_gate == AegisGate::Off || paths.is_empty() {
+        return Ok(());
+    }
+    let c = config.color;
+    println!();
+    println!(
+        "{} {}",
+        c.action.paint("::"),
+        c.bold
+            .paint(tr!("aegis: inspecting {} built packages", paths.len()))
+    );
+
+    let mut blocked = Vec::new();
+    let mut flagged = 0usize;
+    let mut unscanned = 0usize;
+
+    for path in paths {
+        match inspect_one(config, path) {
+            Ok(res) => match res.verdict.as_str() {
+                "block" => {
+                    print_pkg(config, &res, c.error);
+                    blocked.push(res.package.clone());
+                }
+                "warn" => {
+                    print_pkg(config, &res, c.warning);
+                    flagged += 1;
+                }
+                _ => {}
+            },
+            Err(e) => {
+                unscanned += 1;
+                eprintln!(
+                    "{} {}",
+                    c.warning.paint(tr!("warning:")),
+                    tr!("aegis: {} went uninspected: {}", path, e)
+                );
+            }
+        }
+    }
+
+    if unscanned > 0 {
+        eprintln!(
+            "{} {}",
+            c.warning.paint(tr!("warning:")),
+            tr!("{} built packages went uninspected", unscanned)
+        );
+    }
+
+    if config.aegis_gate == AegisGate::Block && !blocked.is_empty() {
+        anyhow::bail!(tr!(
+            "aegis blocked {} built package(s): {}. Nothing was installed.",
+            blocked.len(),
+            blocked.join(", ")
+        ));
+    }
+    if !blocked.is_empty() || flagged > 0 {
+        let n = blocked.len() + flagged;
+        if !ask(
+            config,
+            &tr!("{} built packages have findings. Install anyway?", n),
+            true,
+        ) {
+            anyhow::bail!(tr!("aborted by user"));
+        }
+    }
+    Ok(())
+}
+
+fn inspect_one(config: &Config, path: &str) -> Result<PkgResult> {
+    let out = Command::new(&config.aegis_bin)
+        .args(["aur", "inspect", "--json", path])
+        .stderr(Stdio::inherit())
+        .output()
+        .with_context(|| tr!("could not run {}", config.aegis_bin))?;
+    // Exit 1 just means "block verdict"; the report is still on stdout.
+    // Anything else is a scanner failure and must not be read as clean.
+    let code = out.status.code().unwrap_or(-1);
+    if code != 0 && code != 1 {
+        anyhow::bail!(tr!("scanner exited with {}", code));
+    }
+    let report: Report = serde_json::from_slice(&out.stdout).context("parse aegis output")?;
+    report
+        .results
+        .into_iter()
+        .next()
+        .context("empty aegis report")
+}
+
 /// What the report means for the transaction, independent of rendering.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Outcome {

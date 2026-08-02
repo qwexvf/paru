@@ -372,6 +372,10 @@ impl Installer {
 
     fn do_install(&mut self, config: &Config) -> Result<()> {
         if !self.install_queue.is_empty() {
+            // Last gate before pacman -U. The built packages are on disk and
+            // nothing from them has run as root yet.
+            crate::aegis::gate_built(config, &self.install_queue)?;
+
             let mut args = config.pacman_globals();
             let ask;
             args.op("upgrade");
