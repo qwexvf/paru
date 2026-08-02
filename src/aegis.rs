@@ -48,6 +48,14 @@ struct ReqPkg<'a> {
     votes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     out_of_date: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_submitted: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit_dates: Option<Vec<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    now: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +90,9 @@ pub struct Target<'a> {
     pub maintainer: Option<&'a str>,
     pub votes: Option<u64>,
     pub out_of_date: Option<u64>,
+    /// AUR RPC FirstSubmitted. Server-side, so the maintainer cannot forge
+    /// it — which is what lets the scanner catch a force-pushed history.
+    pub first_submitted: Option<i64>,
 }
 
 /// Run the gate over `targets`. Returns `Ok(())` to continue the
@@ -252,13 +263,20 @@ fn run_scanner(config: &Config, targets: &[Target<'_>]) -> Result<Report> {
     let req = Request {
         packages: targets
             .iter()
-            .map(|t| ReqPkg {
-                name: t.name,
-                dir: t.dir.to_string_lossy().into_owned(),
-                prev_files: prev_files(config, &t.dir),
-                maintainer: t.maintainer,
-                votes: t.votes,
-                out_of_date: t.out_of_date,
+            .map(|t| {
+                let (commit_dates, root_count) = git_history(config, &t.dir);
+                ReqPkg {
+                    name: t.name,
+                    dir: t.dir.to_string_lossy().into_owned(),
+                    prev_files: prev_files(config, &t.dir),
+                    maintainer: t.maintainer,
+                    votes: t.votes,
+                    out_of_date: t.out_of_date,
+                    first_submitted: t.first_submitted,
+                    commit_dates,
+                    root_count,
+                    now: unix_now(),
+                }
             })
             .collect(),
     };
@@ -304,6 +322,39 @@ fn run_scanner(config: &Config, targets: &[Target<'_>]) -> Result<Report> {
     serde_json::from_slice(&out).context("parse aegis output")
 }
 
+/// Commit timestamps (newest first) and the root-commit count, for the
+/// scanner's history-integrity rules. These work on a first install because
+/// they check the attacker-writable git history against `FirstSubmitted`,
+/// which only the AUR server can set.
+fn git_history(config: &Config, dir: &Path) -> (Option<Vec<i64>>, Option<usize>) {
+    let log = Command::new(&config.git_bin)
+        .current_dir(dir)
+        .args(["log", "--format=%at"])
+        .output()
+        .ok();
+    let dates = log.filter(|o| o.status.success()).map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<i64>().ok())
+            .collect::<Vec<_>>()
+    });
+    let roots = Command::new(&config.git_bin)
+        .current_dir(dir)
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count());
+    (dates.filter(|d| !d.is_empty()), roots)
+}
+
+fn unix_now() -> Option<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
 /// Files present in the previous revision, so the scanner's diff rules can
 /// tell a newly-added blob from one that was always there. `None` when
 /// there is no previous revision to compare against — the diff rules then
@@ -336,6 +387,7 @@ mod tests {
             maintainer: None,
             votes: None,
             out_of_date: None,
+            first_submitted: None,
         }
     }
 
