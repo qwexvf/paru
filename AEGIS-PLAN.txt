@@ -403,20 +403,81 @@ What is NOT done is listed at the end of this section.
        (tests/common) would need a mock AUR to cover it.
      - Findings print after "Proceed to review?" (4.4), unavoidable without
        reordering paru's flow.
+     - NO MALICIOUS CORPUS, so the true-positive rate is still unmeasured.
+       False positives are now measured across 41 + 116 + 1200 real
+       samples; true positives rest on ONE case (pgadmin4-server
+       b7de293). Attempted to recover the July 2025 Chaos RAT packages
+       (librewolf-fix-bin, firefox-patch-bin, zen-browser-patched-bin):
+       the AUR git repos still exist but staff force-pushed them to an
+       empty tree ("history removed due to malware"), and the RPC has no
+       record at all. AUR purges malicious samples, so real ones cannot
+       be collected after the fact. Writing reconstructions from public
+       write-ups is possible but measures only whether we detect what we
+       ourselves imagined.
 
 5. LATER GATES, IN VALUE ORDER
 ------------------------------
-G4  post-build, pre-install. Cheap, high value, no new infrastructure.
-    Slot: right before do_install (install.rs:364). Inspect the produced
-    .pkg.tar.zst:
-      - pacman hooks in /usr/share/libalpm/hooks — silent root exec on
-        EVERY future pacman transaction
-      - setuid/setgid bits
-      - .INSTALL present when the previous version had none
-      - files outside /usr /etc /opt, especially /home /root
-      - /etc/ld.so.preload, /etc/sudoers.d, PAM modules, systemd units
-      - file-list diff against `pacman -Ql <pkg>` for the installed version
-    No PKGBUILD text scan can produce any of this.
+G4  [DONE] post-build, pre-install. `aegis aur inspect <pkg.tar.zst>`,
+    wired at the top of do_install. Reads tar headers only — never file
+    bodies — and extracts nothing.
+      ld-preload            CRITICAL  etc/ld.so.preload
+      sudoers-drop-in       CRITICAL  etc/sudoers.d/*
+      file-outside-prefix   CRITICAL under home/ or root/, else HIGH
+      pacman-hook           HIGH      root exec on every future transaction
+      setuid-binary         HIGH
+      pam-module            HIGH
+      cron-drop-in          HIGH
+      install-script        MEDIUM    .INSTALL present
+      setgid-binary         MEDIUM
+    CALIBRATION, 1200 real packages from /var/cache/pacman/pkg:
+    96.8% allow, 3.2% warn, 0 block. No CRITICAL rule fires on any of
+    them. Base rates: pacman-hook 2.0%, setuid 1.3%, pam-module 0.2% —
+    all legitimate system packages, kept HIGH because an AUR package
+    doing the same is worth a look.
+    NOT DONE from the original list: the file-list diff against
+    `pacman -Ql` for the installed version, and ".INSTALL present when
+    the previous version had none". Both need the previous version's
+    file list; presence alone is 3.4% and only informational.
+
+WHY G4 EXISTS — adversarial test of the text rules alone. Four evasions
+written against them, all of which passed clean at the time:
+      e1  payload in .install, no sudo needed (pacman is already root)
+      e2  ELF in a subdirectory, not in source=()
+      e3  fetch a .bin from GitHub releases and exec it
+      e4  base64 in a variable, decode and run across separate lines
+    Current state: e1 warn (3.9 install-hook rules), e2 warn
+    (read_local_files now recurses), e3 allow at the source gate but its
+    effects land in G4, e4 allow — multi-line obfuscation is the
+    structural limit of line-based text rules, and closing it means G3.
+
+3.9 [DONE] .install ROOT-CONTEXT RULES. pacman runs .install as root, but
+    it was being scanned with the same rules as the PKGBUILD.
+    `install -Dm755 x y` in package() is how every package works; in
+    post_install it drops an executable outside pacman's file tracking.
+      install-hook-network           CRITICAL  curl/wget/git clone
+      install-hook-sudoers           CRITICAL
+      install-hook-ld-preload        CRITICAL
+      install-hook-authorized-keys   CRITICAL
+      install-hook-setuid            HIGH
+      install-hook-persistence       HIGH   profile.d, bashrc, cron, units
+      install-hook-privileged-group  HIGH   usermod -aG wheel
+      install-hook-drops-executable  HIGH
+      install-hook-enables-unit      MEDIUM system-wide only
+    CALIBRATION: the 41 .INSTALL scripts shipped by those 1200 packages.
+    Every pattern above occurs ZERO times in them, which is what makes
+    the weights defensible. Final FP on that corpus: 0. On 116 freshly
+    cloned AUR packages: 114 allow / 2 warn / 0 block.
+    Carve-outs the calibration forced, each with a regression test:
+      - privilege-escalation-in-build does not apply to .install.
+        profile-sync-daemon runs `su "$user" -c ...` there, which is
+        dropping privileges from root, not gaining them.
+      - `install -d` makes a directory; only an executable mode on a
+        file counts as dropping an executable.
+      - echoed text is advice, not action. Four of nine .install scripts
+        in the AUR sample print "systemctl enable --now foo" for the
+        user to run. A redirect or a pipe still counts as an action.
+        KNOWN LIMIT: a pipe character inside a quoted string is treated
+        as a real pipe. Safe side — a false positive, not a miss.
 
 G2  post-extract. Once src/ exists, point the EXISTING aegis scanners at it:
       - lockfiles inside the tarball -> OSV/EPSS/KEV (`aegis ci`)
