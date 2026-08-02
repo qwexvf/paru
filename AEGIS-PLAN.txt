@@ -268,7 +268,11 @@ Note: paru's devel/-git update check (devel.rs:253 ls_remote_internal) uses
 
 4. PARU-SIDE CHANGES NEEDED
 ---------------------------
-4.1  New module src/aegis.rs.
+STATUS 2026-08-02: 4.1-4.5 IMPLEMENTED in src/aegis.rs (commit 88c79cc).
+Scanner side is aegis-rs `aegis aur scan|gate` (aegis-pkgbuild crate).
+What is NOT done is listed at the end of this section.
+
+4.1  New module src/aegis.rs. [DONE]
 
 4.2  Config (src/config.rs, src/command_line.rs — copy the ParallelBuild
      entries added by this fork as a template):
@@ -342,6 +346,21 @@ Note: paru's devel/-git update check (devel.rs:253 ls_remote_internal) uses
      measure how many produce findings. If the common case is not "silent",
      the rules need tightening, not the policy.
 
+
+4.6  NOT DONE — carried forward
+     - The -B / pkgbuild-repo hole (2.1). The gate filters to Base::Aur
+       only; -B targets are silently ungated. Scoped out of v1 deliberately,
+       but it is a real gap, not a solved problem.
+     - maintainer-changed. paru now sends `maintainer` in the payload, but
+       nothing persists the PREVIOUS maintainer, so the rule cannot fire.
+       Needs local state (4.3).
+     - No end-to-end test through a real `paru -S`. Verified: the exact JSON
+       paru emits produces the right verdicts; classify()/report-parsing are
+       unit tested; flags and paru.conf keys parse and reject bad values.
+       NOT verified: a full install run driving the gate. The mock harness
+       (tests/common) would need a mock AUR to cover it.
+     - Findings print after "Proceed to review?" (4.4), unavoidable without
+       reordering paru's flow.
 
 5. LATER GATES, IN VALUE ORDER
 ------------------------------
