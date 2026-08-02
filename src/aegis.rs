@@ -1,0 +1,414 @@
+//! The aegis supply-chain gate.
+//!
+//! Runs after `download_pkgbuilds` and before `pre_build_command`: the last
+//! point in the install path where every AUR PKGBUILD is on disk and
+//! nothing from it has executed yet. See AEGIS-PLAN.txt §2.
+//!
+//! Everything the scanner needs is already in memory at that point, so the
+//! gate makes no network calls of its own. One subprocess per transaction,
+//! not per package.
+//!
+//! Policy:
+//!   - `block`  → print findings, abort the transaction
+//!   - `warn`   → print findings, prompt
+//!   - `allow`  → silent
+//!
+//! Fails **open**. A missing binary, a timeout, or unparseable output must
+//! never brick an install — but it always says how many packages went
+//! unscanned. A gate that can silently do nothing is worse than no gate.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ansiterm::Style;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tr::tr;
+
+use crate::config::{AegisGate, Config};
+use crate::fmt::print_indent;
+use crate::util::ask;
+
+#[derive(Serialize)]
+struct Request<'a> {
+    packages: Vec<ReqPkg<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReqPkg<'a> {
+    name: &'a str,
+    dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maintainer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    votes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    out_of_date: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    results: Vec<PkgResult>,
+}
+
+#[derive(Deserialize)]
+struct PkgResult {
+    package: String,
+    verdict: String,
+    #[serde(default)]
+    findings: Vec<Finding>,
+}
+
+#[derive(Deserialize)]
+struct Finding {
+    severity: String,
+    rule: String,
+    #[serde(rename = "where")]
+    where_: String,
+    message: String,
+    #[serde(default)]
+    evidence: String,
+}
+
+/// One package to scan. `dir` is resolved by the caller because AUR and
+/// pkgbuild-repo targets live in different trees (AEGIS-PLAN.txt §4.3).
+pub struct Target<'a> {
+    pub name: &'a str,
+    pub dir: std::path::PathBuf,
+    pub maintainer: Option<&'a str>,
+    pub votes: Option<u64>,
+    pub out_of_date: Option<u64>,
+}
+
+/// Run the gate over `targets`. Returns `Ok(())` to continue the
+/// transaction, `Err` to abort it.
+pub fn gate(config: &Config, targets: &[Target<'_>]) -> Result<()> {
+    if config.aegis_gate == AegisGate::Off || targets.is_empty() {
+        return Ok(());
+    }
+    let c = config.color;
+
+    println!();
+    println!(
+        "{} {}",
+        c.action.paint("::"),
+        c.bold
+            .paint(tr!("aegis: scanning {} packages", targets.len()))
+    );
+
+    let report = match run_scanner(config, targets) {
+        Ok(r) => r,
+        Err(e) => {
+            // Fail open, loudly. The count is the important part — a user
+            // must never conclude "no findings" from "never ran".
+            eprintln!("{} {}", c.error.paint(tr!("error:")), tr!("aegis: {}", e));
+            eprintln!(
+                "{} {}",
+                c.warning.paint(tr!("warning:")),
+                tr!(
+                    "{} packages went unscanned — no supply-chain checks were applied",
+                    targets.len()
+                )
+            );
+            return Ok(());
+        }
+    };
+
+    let Outcome {
+        blocked,
+        warned,
+        clean,
+        missing,
+    } = classify(&report, targets);
+
+    for res in &report.results {
+        match res.verdict.as_str() {
+            "block" => print_pkg(config, res, c.error),
+            "warn" => print_pkg(config, res, c.warning),
+            _ => {}
+        }
+    }
+
+    if clean > 0 {
+        println!("  {}", tr!("{} packages clean", clean));
+    }
+    if missing > 0 {
+        eprintln!(
+            "{} {}",
+            c.warning.paint(tr!("warning:")),
+            tr!("{} packages went unscanned", missing)
+        );
+    }
+
+    // AegisGate=warn downgrades block to a prompt; it never aborts.
+    if config.aegis_gate == AegisGate::Block && !blocked.is_empty() {
+        anyhow::bail!(tr!(
+            "aegis blocked {} package(s): {}. Re-run with --noaegis to override.",
+            blocked.len(),
+            blocked.join(", ")
+        ));
+    }
+
+    if !blocked.is_empty() || !warned.is_empty() {
+        let n = blocked.len() + warned.len();
+        if !ask(
+            config,
+            &tr!("{} packages have findings. Continue?", n),
+            true,
+        ) {
+            anyhow::bail!(tr!("aborted by user"));
+        }
+    }
+    Ok(())
+}
+
+/// What the report means for the transaction, independent of rendering.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Outcome {
+    blocked: Vec<String>,
+    warned: Vec<String>,
+    clean: usize,
+    /// Targets the scanner returned no result for. Unscanned, not clean —
+    /// the distinction is the whole point of reporting it.
+    missing: usize,
+}
+
+fn classify(report: &Report, targets: &[Target<'_>]) -> Outcome {
+    let mut out = Outcome {
+        missing: targets
+            .iter()
+            .filter(|t| !report.results.iter().any(|r| r.package == t.name))
+            .count(),
+        ..Default::default()
+    };
+    for res in &report.results {
+        match res.verdict.as_str() {
+            "block" => out.blocked.push(res.package.clone()),
+            "warn" => out.warned.push(res.package.clone()),
+            // An unrecognised verdict is treated as clean rather than
+            // fatal: a newer scanner adding a verdict name must not brick
+            // installs on an older paru.
+            _ => out.clean += 1,
+        }
+    }
+    out
+}
+
+fn print_pkg(config: &Config, res: &PkgResult, style: Style) {
+    let c = config.color;
+    println!(
+        "{} {} {}",
+        c.action.paint("::"),
+        c.bold.paint(&res.package),
+        style.paint(res.verdict.to_uppercase())
+    );
+    // Most severe first so a critical cannot scroll away behind noise.
+    let mut findings: Vec<&Finding> = res.findings.iter().collect();
+    findings.sort_by_key(|f| std::cmp::Reverse(severity_rank(&f.severity)));
+
+    for f in findings {
+        let sev = match f.severity.as_str() {
+            "critical" | "high" => c.error,
+            "medium" => c.warning,
+            _ => Style::new(),
+        };
+        println!(
+            "     {} {} {}",
+            sev.paint(format!("{:<8}", f.severity)),
+            c.bold.paint(&f.rule),
+            f.where_
+        );
+        // Wrap the message at the terminal width rather than letting it
+        // run off the edge; evidence stays on one line so it can be copied.
+        print!("{:>15}", "");
+        print_indent(
+            Style::new(),
+            15,
+            15,
+            config.cols,
+            " ",
+            f.message.split_whitespace(),
+        );
+        if !f.evidence.is_empty() {
+            println!("{:>15}{}", "", Style::new().dimmed().paint(&f.evidence));
+        }
+    }
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s {
+        "critical" => 3,
+        "high" => 2,
+        "medium" => 1,
+        _ => 0,
+    }
+}
+
+fn run_scanner(config: &Config, targets: &[Target<'_>]) -> Result<Report> {
+    let req = Request {
+        packages: targets
+            .iter()
+            .map(|t| ReqPkg {
+                name: t.name,
+                dir: t.dir.to_string_lossy().into_owned(),
+                prev_files: prev_files(config, &t.dir),
+                maintainer: t.maintainer,
+                votes: t.votes,
+                out_of_date: t.out_of_date,
+            })
+            .collect(),
+    };
+    let payload = serde_json::to_vec(&req).context("encode aegis request")?;
+
+    let mut child = Command::new(&config.aegis_bin)
+        .args(["aur", "gate"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| tr!("could not run {}", config.aegis_bin))?;
+
+    child
+        .stdin
+        .take()
+        .context("aegis stdin")?
+        .write_all(&payload)
+        .context("write aegis request")?;
+
+    // Poll rather than wait() so a hung scanner cannot stall the install
+    // forever. AegisTimeout=0 disables the timeout.
+    let deadline = Duration::from_secs(config.aegis_timeout);
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().context("wait for aegis")? {
+            if !status.success() {
+                anyhow::bail!(tr!("scanner exited with {}", status));
+            }
+            break;
+        }
+        if config.aegis_timeout > 0 && start.elapsed() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(tr!("timed out after {}s", config.aegis_timeout));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut child.stdout.take().context("aegis stdout")?, &mut out)
+        .context("read aegis output")?;
+    serde_json::from_slice(&out).context("parse aegis output")
+}
+
+/// Files present in the previous revision, so the scanner's diff rules can
+/// tell a newly-added blob from one that was always there. `None` when
+/// there is no previous revision to compare against — the diff rules then
+/// stay quiet rather than flagging every file as new.
+fn prev_files(config: &Config, dir: &Path) -> Option<Vec<String>> {
+    let out = Command::new(&config.git_bin)
+        .current_dir(dir)
+        .args(["ls-tree", "--name-only", "-r", "HEAD~1"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None; // shallow clone, or the very first revision
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|s| s.to_string())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(name: &str) -> Target<'_> {
+        Target {
+            name,
+            dir: std::path::PathBuf::from("/nonexistent"),
+            maintainer: None,
+            votes: None,
+            out_of_date: None,
+        }
+    }
+
+    fn report(pairs: &[(&str, &str)]) -> Report {
+        Report {
+            results: pairs
+                .iter()
+                .map(|(p, v)| PkgResult {
+                    package: (*p).to_string(),
+                    verdict: (*v).to_string(),
+                    findings: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn classify_splits_by_verdict() {
+        let r = report(&[("a", "block"), ("b", "warn"), ("c", "allow")]);
+        let t = [target("a"), target("b"), target("c")];
+        let o = classify(&r, &t);
+        assert_eq!(o.blocked, ["a"]);
+        assert_eq!(o.warned, ["b"]);
+        assert_eq!(o.clean, 1);
+        assert_eq!(o.missing, 0);
+    }
+
+    #[test]
+    fn unreported_target_counts_as_missing_not_clean() {
+        // The failure that would matter most: a package silently skipped
+        // must never be presented as scanned-and-fine.
+        let r = report(&[("a", "allow")]);
+        let t = [target("a"), target("ghost")];
+        let o = classify(&r, &t);
+        assert_eq!(o.missing, 1);
+        assert_eq!(o.clean, 1);
+    }
+
+    #[test]
+    fn unknown_verdict_is_not_fatal() {
+        // Forward compatibility: a newer scanner verdict must not brick an
+        // older paru.
+        let o = classify(&report(&[("a", "quarantine")]), &[target("a")]);
+        assert!(o.blocked.is_empty());
+        assert_eq!(o.clean, 1);
+    }
+
+    #[test]
+    fn report_json_parses_the_scanner_contract() {
+        let raw = r#"{"results":[{"package":"p","verdict":"block","findings":[
+            {"severity":"critical","rule":"privilege-escalation-in-build",
+             "where":"PKGBUILD:build()","message":"m","evidence":"sudo x"}]}]}"#;
+        let r: Report = serde_json::from_str(raw).unwrap();
+        assert_eq!(r.results[0].verdict, "block");
+        assert_eq!(
+            r.results[0].findings[0].rule,
+            "privilege-escalation-in-build"
+        );
+        assert_eq!(r.results[0].findings[0].where_, "PKGBUILD:build()");
+    }
+
+    #[test]
+    fn findings_may_be_absent() {
+        let r: Report =
+            serde_json::from_str(r#"{"results":[{"package":"p","verdict":"allow"}]}"#).unwrap();
+        assert!(r.results[0].findings.is_empty());
+    }
+
+    #[test]
+    fn severity_ranks_critical_highest() {
+        assert!(severity_rank("critical") > severity_rank("high"));
+        assert!(severity_rank("high") > severity_rank("medium"));
+        assert!(severity_rank("medium") > severity_rank("info"));
+        assert_eq!(severity_rank("nonsense"), 0);
+    }
+}

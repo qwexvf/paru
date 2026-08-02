@@ -339,6 +339,24 @@ impl FromStr for Mode {
     }
 }
 
+/// How hard the aegis supply-chain gate bites. `Block` aborts the
+/// transaction on a block verdict and prompts on a warn; `Warn` prints
+/// findings and prompts but never aborts; `Off` disables the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AegisGate {
+    Off,
+    Warn,
+    Block,
+}
+
+impl ConfigEnum for AegisGate {
+    const VALUE_LOOKUP: ConfigEnumValues<Self> = &[
+        ("off", Self::Off),
+        ("warn", Self::Warn),
+        ("block", Self::Block),
+    ];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YesNoAll {
     Yes,
@@ -480,6 +498,17 @@ pub struct Config {
     pub sign_db: Sign,
 
     pub pre_build_command: Option<String>,
+
+    // aegis supply-chain gate. Runs after the PKGBUILDs are on disk and
+    // before any makepkg stage — the last point where nothing has executed.
+    // Defaults to off: a scanner that is not installed must not change
+    // behaviour for anyone who has not opted in.
+    #[default(AegisGate::Off)]
+    pub aegis_gate: AegisGate,
+    #[default = "aegis"]
+    pub aegis_bin: String,
+    #[default = 30]
+    pub aegis_timeout: u64,
 
     #[default = "makepkg"]
     pub makepkg_bin: String,
@@ -1126,6 +1155,9 @@ then initialise it with:
             "Limit" => self.limit = value?.parse()?,
             "CompletionInterval" => self.completion_interval = value?.parse()?,
             "ParallelBuild" => self.parallel_build = value?.parse()?,
+            "AegisGate" => self.aegis_gate = ConfigEnum::from_str(key, value?.as_str())?,
+            "AegisBin" => self.aegis_bin = value?,
+            "AegisTimeout" => self.aegis_timeout = value?.parse()?,
             "ParallelDownload" => self.parallel_download = value?.parse()?,
             "PacmanConf" => self.pacman_conf = Some(value?),
             "MakepkgConf" => self.makepkg_conf = Some(value?),

@@ -1,7 +1,7 @@
 use crate::args::{PACMAN_FLAGS, PACMAN_GLOBALS};
 use crate::config::{
-    Colors, Config, ConfigEnum, LocalRepos, Mode, Op, Sign, SortMode, YesNoAll, YesNoAllTree,
-    YesNoAsk,
+    AegisGate, Colors, Config, ConfigEnum, LocalRepos, Mode, Op, Sign, SortMode, YesNoAll,
+    YesNoAllTree, YesNoAsk,
 };
 
 use std::fmt;
@@ -208,6 +208,15 @@ impl Config {
 
             Arg::Long("completioninterval") => {
                 self.completion_interval = value?
+                    .parse()
+                    .map_err(|_| anyhow!("option {} must be a number", arg))?
+            }
+            Arg::Long("aegis") => self.aegis_gate = AegisGate::Block,
+            Arg::Long("noaegis") => self.aegis_gate = AegisGate::Off,
+            Arg::Long("aegisgate") => self.aegis_gate = ConfigEnum::from_str(argkey, value?)?,
+            Arg::Long("aegisbin") => self.aegis_bin = value?.to_string(),
+            Arg::Long("aegistimeout") => {
+                self.aegis_timeout = value?
                     .parse()
                     .map_err(|_| anyhow!("option {} must be a number", arg))?
             }
@@ -428,6 +437,9 @@ fn takes_value(arg: Arg) -> TakesValue {
         Arg::Long("rootchrootpkgs") => TakesValue::Required,
         Arg::Long("completioninterval") => TakesValue::Required,
         Arg::Long("parallelbuild") => TakesValue::Required,
+        Arg::Long("aegisgate") => TakesValue::Required,
+        Arg::Long("aegisbin") => TakesValue::Required,
+        Arg::Long("aegistimeout") => TakesValue::Required,
         Arg::Long("paralleldownload") => TakesValue::Required,
         Arg::Long("sortby") => TakesValue::Required,
         Arg::Long("searchby") => TakesValue::Required,

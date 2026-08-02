@@ -58,6 +58,11 @@ pub fn help() {
     printtr!("    --completioninterval   <n> Time in days to refresh completion cache");
     printtr!("    --parallelbuild        <n> Build up to n packages at once");
     printtr!("    --paralleldownload     <n> Fetch sources for n packages at once");
+    printtr!("    --aegis                    Enable the aegis supply-chain gate (block mode)");
+    printtr!("    --noaegis                  Disable the aegis supply-chain gate");
+    printtr!("    --aegisgate <mode>         Gate mode: off, warn or block");
+    printtr!("    --aegisbin  <path>         Path to the aegis binary");
+    printtr!("    --aegistimeout <n>         Seconds to wait for the scanner (0 = no limit)");
     printtr!("    --sortby    <field>    Sort AUR results by a specific field during search");
     printtr!("    --searchby  <field>    Search for packages using a specified field");
     printtr!("    --limit     <limit>    Limits the number of items returned in a search");

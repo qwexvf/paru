@@ -1345,6 +1345,33 @@ impl Installer {
         let bases = actions.iter_aur_pkgs().cloned().collect();
         self.download_pkgbuilds(config, &bases).await?;
 
+        // The aegis gate. This is the last point where every AUR PKGBUILD is
+        // on disk and nothing from it has run — pre_build_command is next,
+        // then makepkg. See AEGIS-PLAN.txt §2.
+        //
+        // AUR targets only. A -B / pkgbuild-repo PKGBUILD has already been
+        // sourced by `makepkg --printsrcinfo` during pkgbuild_repos.refresh,
+        // so gating it here would be theatre (§2.1).
+        let aegis_targets = actions
+            .build
+            .iter()
+            .filter_map(|pkg| match pkg {
+                Base::Aur(base) => {
+                    let name = base.package_base();
+                    let meta = cache.get(name);
+                    Some(crate::aegis::Target {
+                        name,
+                        dir: config.fetch.clone_dir.join(name),
+                        maintainer: meta.and_then(|m| m.maintainer.as_deref()),
+                        votes: meta.map(|m| m.num_votes as u64),
+                        out_of_date: meta.and_then(|m| m.out_of_date).map(|d| d as u64),
+                    })
+                }
+                Base::Pkgbuild(_) => None,
+            })
+            .collect::<Vec<_>>();
+        crate::aegis::gate(config, &aegis_targets)?;
+
         for pkg in &actions.build {
             match pkg {
                 Base::Aur(base) => {

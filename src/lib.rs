@@ -1,3 +1,4 @@
+mod aegis;
 mod args;
 mod chroot;
 mod clean;
