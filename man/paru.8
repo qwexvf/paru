@@ -686,6 +686,46 @@ Defaults to 0, meaning use the same value as
 .BR \-\-parallelbuild .
 
 .TP
+.B \-\-aegis
+Enable the aegis supply-chain gate in block mode. Shorthand for
+.BR \-\-aegisgate=block .
+
+.TP
+.B \-\-noaegis
+Disable the aegis supply-chain gate. Shorthand for
+.BR \-\-aegisgate=off .
+
+.TP
+.B \-\-aegisgate off|warn|block
+Scan each AUR package's PKGBUILD and .install hooks with the external
+.B aegis
+scanner before anything from them executes.
+.B block
+aborts the transaction on a block verdict and prompts on a warning;
+.B warn
+prints findings and prompts but never aborts;
+.B off
+disables the gate. Defaults to
+.BR off .
+The gate fails open: a missing scanner, a timeout, or unparseable output lets the
+install continue and reports how many packages went unscanned. Only AUR targets
+are gated. See
+.B AegisGate
+in
+.BR paru.conf (5).
+
+.TP
+.B \-\-aegisbin <path>
+The aegis binary to run. Defaults to
+.BR aegis ,
+found on $PATH.
+
+.TP
+.B \-\-aegistimeout <n>
+Seconds to wait for the scanner before giving up and continuing unscanned.
+0 disables the timeout. Defaults to 30.
+
+.TP
 .B \-\-rebuild [yes|no|all|tree]
 Always build target packages even when a copy is available in cache. If all is
 selected then all packages are rebuilt, not only targets. If tree is selected then

@@ -12,49 +12,15 @@ Paru is your standard pacman wrapping AUR helper with lots of features and minim
 
 [![asciicast](https://asciinema.org/a/sEh1ZpZZUgXUsgqKxuDdhpdEE.svg)](https://asciinema.org/a/sEh1ZpZZUgXUsgqKxuDdhpdEE)
 
-## Fork: parallel builds and a worker view
+## Why this fork
 
-This fork adds concurrent source fetching, concurrent building, and a live
-worker view. Both are opt-in — with no configuration paru behaves exactly as
-upstream does.
+Two opt-in features on top of upstream paru. Both are off by default, so with no
+configuration it behaves exactly like upstream:
 
-```
---parallelbuild <n>      build up to n packages at once     (paru.conf: ParallelBuild)
---paralleldownload <n>   fetch n at once, 0 = same as parallelbuild
-                                                            (paru.conf: ParallelDownload)
-```
-
-**Parallel fetching.** Sources for every package are downloaded and
-checksum-verified up front, N at a time, so one slow download no longer
-blocks an unrelated package's build.
-
-**Parallel building.** Packages are grouped into dependency levels — nothing
-in a level depends on anything else in it, so the whole level builds at once,
-and levels act as barriers. Each build leases `nproc/n` cores through
-`MAKEFLAGS`, `CARGO_BUILD_JOBS` and `GOMAXPROCS`, so N concurrent builds don't
-oversubscribe the machine. Installing stays serial, because pacman holds a
-global database lock.
-
-**Worker view.** Packages appear in a sidebar; the selected one's progress and
-live `makepkg` output fill the rest of the screen. Stages (downloading,
-verifying, extracting, building, checking, packaging, compressing) are read
-from makepkg's own output. Arrow keys or a click switch packages, `PgUp`/`PgDn`
-scroll, `End` resumes following, `Ctrl-C` aborts. It falls back to a plain
-progress bar when stdout isn't a terminal or the window is too small, and is
-torn down before the install step so it never fights pacman for the terminal.
-
-Rough numbers, 3 packages against a local server with 4s latency and a 6s
-build each:
-
-| | download only | download + build |
-|---|---|---|
-| `--parallelbuild 1` | 22s | 43s |
-| `--parallelbuild 4` | 15s | **17s** |
-
-Limitations: `--chroot` still builds serially, since one chroot can't be
-shared by concurrent builds. VCS (`git+`) sources show no transfer rate — they
-clone into a directory rather than a `.part` file. The upload column is always
-zero; makepkg never uploads.
+- **Parallel builds** — concurrent source fetching and building with a live
+  worker view (`--parallelbuild`, `--paralleldownload`).
+- **Aegis gate** — screens each AUR `PKGBUILD` and `.install` hook with an
+  external `aegis` scanner before any of it runs (`--aegisgate off|warn|block`).
 
 ## Installation
 
