@@ -129,12 +129,59 @@ pub fn gate(config: &Config, targets: &[Target<'_>]) -> Result<()> {
         }
     };
 
+    let names: Vec<&str> = targets.iter().map(|t| t.name).collect();
+    apply_outcome(config, &report, &names)
+}
+
+/// Scan downloaded package sources after `makepkg --verifysource` and before
+/// `pkgver()` or package build runs. Same policy and fail-open contract as `gate`.
+pub fn gate_sources(config: &Config, targets: &[(String, std::path::PathBuf)]) -> Result<()> {
+    if config.aegis_gate == AegisGate::Off || targets.is_empty() {
+        return Ok(());
+    }
+    let c = config.color;
+    println!();
+    println!(
+        "{} {}",
+        c.action.paint("::"),
+        c.bold.paint(tr!(
+            "aegis: scanning sources for {} packages",
+            targets.len()
+        ))
+    );
+
+    let report = match run_sources_scanner(config, targets) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "{} {}",
+                c.warning.paint(tr!("warning:")),
+                tr!(
+                    "aegis: source scan failed ({}) — continuing without scanning sources",
+                    e
+                )
+            );
+            eprintln!(
+                "{} {}",
+                c.warning.paint(tr!("warning:")),
+                tr!("{} packages went unscanned", targets.len())
+            );
+            return Ok(());
+        }
+    };
+
+    let names: Vec<&str> = targets.iter().map(|(n, _)| n.as_str()).collect();
+    apply_outcome(config, &report, &names)
+}
+
+fn apply_outcome(config: &Config, report: &Report, expected: &[&str]) -> Result<()> {
+    let c = config.color;
     let Outcome {
         blocked,
         warned,
         clean,
         missing,
-    } = classify(&report, targets);
+    } = classify_names(report, expected);
 
     for res in &report.results {
         match res.verdict.as_str() {
@@ -287,11 +334,17 @@ struct Outcome {
     missing: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn classify(report: &Report, targets: &[Target<'_>]) -> Outcome {
+    let expected: Vec<&str> = targets.iter().map(|t| t.name).collect();
+    classify_names(report, &expected)
+}
+
+fn classify_names(report: &Report, expected: &[&str]) -> Outcome {
     let mut out = Outcome {
-        missing: targets
+        missing: expected
             .iter()
-            .filter(|t| !report.results.iter().any(|r| r.package == t.name))
+            .filter(|name| !report.results.iter().any(|r| r.package == **name))
             .count(),
         ..Default::default()
     };
@@ -396,13 +449,36 @@ fn run_scanner(config: &Config, targets: &[Target<'_>]) -> Result<Report> {
         .write_all(&payload)
         .context("write aegis request")?;
 
+    wait_and_read(config, child, false)
+}
+
+fn run_sources_scanner(
+    config: &Config,
+    targets: &[(String, std::path::PathBuf)],
+) -> Result<Report> {
+    let child = Command::new(&config.aegis_bin)
+        .args(["aur", "sources", "--json"])
+        .args(targets.iter().map(|(_, dir)| dir))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| tr!("could not run {}", config.aegis_bin))?;
+    wait_and_read(config, child, true)
+}
+
+fn wait_and_read(
+    config: &Config,
+    mut child: std::process::Child,
+    accept_exit_one: bool,
+) -> Result<Report> {
     // Poll rather than wait() so a hung scanner cannot stall the install
     // forever. AegisTimeout=0 disables the timeout.
     let deadline = Duration::from_secs(config.aegis_timeout);
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().context("wait for aegis")? {
-            if !status.success() {
+            let code = status.code().unwrap_or(-1);
+            if code != 0 && !(accept_exit_one && code == 1) {
                 anyhow::bail!(tr!("scanner exited with {}", status));
             }
             break;
@@ -561,5 +637,21 @@ mod tests {
         assert!(severity_rank("high") > severity_rank("medium"));
         assert!(severity_rank("medium") > severity_rank("info"));
         assert_eq!(severity_rank("nonsense"), 0);
+    }
+
+    #[test]
+    fn classify_names_handles_sources_report() {
+        let raw = r#"{"results":[
+            {"package":"pkg-a","verdict":"allow","findings":[]},
+            {"package":"pkg-b","verdict":"warn","findings":[
+                {"severity":"high","rule":"source-scan-incomplete","where":"sources","message":"partial"}
+            ]}
+        ]}"#;
+        let r: Report = serde_json::from_str(raw).unwrap();
+        let o = classify_names(&r, &["pkg-a", "pkg-b", "pkg-c"]);
+        assert_eq!(o.clean, 1);
+        assert_eq!(o.warned, ["pkg-b"]);
+        assert!(o.blocked.is_empty());
+        assert_eq!(o.missing, 1);
     }
 }

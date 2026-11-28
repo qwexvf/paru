@@ -80,6 +80,8 @@ struct Installer {
     // (pkgname -> built package path, version). The serial loop picks these
     // up instead of running makepkg again.
     prebuilt: HashMap<String, (HashMap<String, String>, String)>,
+    // package dirs whose downloaded sources have already passed gate_sources.
+    source_gated: HashSet<PathBuf>,
 }
 
 pub async fn install(config: &mut Config, targets_str: &[String]) -> Result<()> {
@@ -130,6 +132,7 @@ impl Installer {
             new_devel_info: DevelInfo::default(),
             built: Vec::new(),
             prebuilt: HashMap::new(),
+            source_gated: HashSet::new(),
         }
     }
 
@@ -580,6 +583,13 @@ impl Installer {
                 .success()
                 .with_context(|| tr!("failed to download sources for '{}'", base))?;
 
+            if self.source_gated.insert(dir.to_path_buf()) {
+                crate::aegis::gate_sources(
+                    config,
+                    &[(base.package_base().to_string(), dir.to_path_buf())],
+                )?;
+            }
+
             // pkgver bump
             let mut args = vec!["-ofA"];
             if !config.keep_src {
@@ -859,7 +869,7 @@ impl Installer {
     ///
     /// Note this sources each PKGBUILD, which executes its top-level bash.
     /// Anything that gates on PKGBUILD content has to run before this.
-    async fn prefetch_sources(&self, config: &Config, build: &[Base]) -> Result<()> {
+    async fn prefetch_sources(&mut self, config: &Config, build: &[Base]) -> Result<()> {
         let jobs = if config.parallel_download > 0 {
             config.parallel_download
         } else {
@@ -868,6 +878,12 @@ impl Installer {
         if jobs <= 1 || config.chroot || build.len() < 2 {
             return Ok(());
         }
+
+        let pkgbases: HashMap<PathBuf, String> = build
+            .iter()
+            .filter(|b| b.build())
+            .map(|b| (base_dir(config, b), b.package_base().to_string()))
+            .collect();
 
         let targets: Vec<(String, PathBuf)> = build
             .iter()
@@ -894,7 +910,7 @@ impl Installer {
         let opts = exec::MakepkgOpts::default();
         let opts = &opts;
 
-        let results: Vec<(String, Result<()>)> = stream::iter(targets.into_iter().enumerate())
+        let results: Vec<(PathBuf, Result<()>)> = stream::iter(targets.into_iter().enumerate())
             .map(|(index, (name, dir))| {
                 let report = JobReport { handle, index };
                 let reporter = &reporter;
@@ -909,7 +925,7 @@ impl Installer {
                     )
                     .await;
                     reporter.job_done(index, &name, res.is_ok());
-                    (name, res)
+                    (dir, res)
                 }
             })
             .buffer_unordered(jobs)
@@ -921,10 +937,21 @@ impl Installer {
             println!("  {}", line);
         }
 
-        for (_, res) in results {
-            if let Err(e) = res {
-                print_error(config.color.error, e);
+        let mut gated_targets = Vec::new();
+        for (dir, res) in results {
+            match res {
+                Ok(()) => {
+                    if let Some(pkgbase) = pkgbases.get(&dir) {
+                        gated_targets.push((pkgbase.clone(), dir));
+                    }
+                }
+                Err(e) => print_error(config.color.error, e),
             }
+        }
+
+        crate::aegis::gate_sources(config, &gated_targets)?;
+        for (_, dir) in gated_targets {
+            self.source_gated.insert(dir);
         }
 
         Ok(())
