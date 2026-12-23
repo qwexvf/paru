@@ -7,12 +7,14 @@ on:
       - 'testdata/**'
       - 'tests/**'
       - 'Cargo.*'
+      - '.github/workflows/paru.yml'
   pull_request:
     paths:
       - 'src/*.rs'
       - 'testdata/**'
       - 'tests/**'
       - 'Cargo.*'
+      - '.github/workflows/paru.yml'
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,6 +35,20 @@ jobs:
         with:
           cache-on-failure: true
 
+      # The tests install packages from the 2021-04-30 snapshot on
+      # archive.archlinux.org and share them through testdata/pkg. Keep that
+      # directory between runs, and make it writable for the test user, so
+      # a run downloads each package once at most.
+      - name: Restore test packages
+        uses: actions/cache/restore@v4
+        with:
+          path: testdata/pkg
+          key: testpkg-${{ hashFiles('testdata/pacman.conf') }}-${{ github.run_id }}
+          restore-keys: testpkg-${{ hashFiles('testdata/pacman.conf') }}-
+
+      - name: Make test package dir writable
+        run: mkdir -p testdata/pkg && chown -R nobody testdata/pkg
+
       - name: Format
         run: cargo fmt -- --check
 
@@ -41,6 +57,13 @@ jobs:
 
       - name: Test
         run: sudo -u nobody XDG_STATE_HOME=/tmp CARGO_HOME=/tmp/cargo cargo test --locked --features generate,mock --target-dir=/tmp -- --nocapture
+
+      - name: Save test packages
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: testdata/pkg
+          key: testpkg-${{ hashFiles('testdata/pacman.conf') }}-${{ github.run_id }}-test
 
   test-git:
     runs-on: ubuntu-latest
@@ -66,6 +89,20 @@ jobs:
         with:
           cache-on-failure: true
 
+      # The tests install packages from the 2021-04-30 snapshot on
+      # archive.archlinux.org and share them through testdata/pkg. Keep that
+      # directory between runs, and make it writable for the test user, so
+      # a run downloads each package once at most.
+      - name: Restore test packages
+        uses: actions/cache/restore@v4
+        with:
+          path: testdata/pkg
+          key: testpkg-${{ hashFiles('testdata/pacman.conf') }}-${{ github.run_id }}
+          restore-keys: testpkg-${{ hashFiles('testdata/pacman.conf') }}-
+
+      - name: Make test package dir writable
+        run: mkdir -p testdata/pkg && chown -R nobody testdata/pkg
+
       - name: Format
         run: cargo fmt -- --check
 
@@ -74,3 +111,10 @@ jobs:
 
       - name: Test
         run: sudo -u nobody XDG_STATE_HOME=/tmp CARGO_HOME=/tmp/cargo cargo test --locked --features git,generate,mock --target-dir=/tmp -- --nocapture
+
+      - name: Save test packages
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: testdata/pkg
+          key: testpkg-${{ hashFiles('testdata/pacman.conf') }}-${{ github.run_id }}-git
