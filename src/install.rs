@@ -1397,6 +1397,7 @@ impl Installer {
                         votes: meta.map(|m| m.num_votes as u64),
                         out_of_date: meta.and_then(|m| m.out_of_date).map(|d| d as u64),
                         first_submitted: meta.map(|m| m.first_submitted as i64),
+                        last_modified: meta.and_then(|m| u64::try_from(m.last_modified).ok()),
                     })
                 }
                 Base::Pkgbuild(_) => None,
