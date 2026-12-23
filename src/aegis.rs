@@ -51,6 +51,8 @@ struct ReqPkg<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     first_submitted: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    last_modified: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     commit_dates: Option<Vec<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     root_count: Option<usize>,
@@ -93,6 +95,10 @@ pub struct Target<'a> {
     /// AUR RPC FirstSubmitted. Server-side, so the maintainer cannot forge
     /// it — which is what lets the scanner catch a force-pushed history.
     pub first_submitted: Option<i64>,
+    /// AUR RPC LastModified. The scanner logs it next to the clone's HEAD
+    /// date (qwexvf/aegis-cli#133) to measure how far the two drift right
+    /// after a fetch, before any rule depends on it.
+    pub last_modified: Option<u64>,
 }
 
 /// Run the gate over `targets`. Returns `Ok(())` to continue the
@@ -425,6 +431,7 @@ fn run_scanner(config: &Config, targets: &[Target<'_>]) -> Result<Report> {
                     votes: t.votes,
                     out_of_date: t.out_of_date,
                     first_submitted: t.first_submitted,
+                    last_modified: t.last_modified,
                     commit_dates,
                     root_count,
                     now: unix_now(),
@@ -563,6 +570,7 @@ mod tests {
             votes: None,
             out_of_date: None,
             first_submitted: None,
+            last_modified: None,
         }
     }
 
@@ -577,6 +585,29 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn last_modified_goes_out_under_the_scanner_field_name() {
+        // aegis rejects unknown fields, so a misspelt key would fail the
+        // whole gate rather than just drop the value.
+        let pkg = |last_modified| ReqPkg {
+            name: "a",
+            dir: "/nonexistent".into(),
+            prev_files: None,
+            maintainer: None,
+            votes: None,
+            out_of_date: None,
+            first_submitted: None,
+            last_modified,
+            commit_dates: None,
+            root_count: None,
+            now: None,
+        };
+        let v = serde_json::to_value(pkg(Some(1_785_000_000))).unwrap();
+        assert_eq!(v["last_modified"], 1_785_000_000);
+        let v = serde_json::to_value(pkg(None)).unwrap();
+        assert!(v.get("last_modified").is_none(), "{v}");
     }
 
     #[test]
